@@ -148,6 +148,37 @@ export const MIN_STEAM_DURATION_S = 1;
 /** The DE1's ceiling for TargetSteamLength -- a single wire byte. */
 export const MAX_STEAM_DURATION_S = 255;
 
+export const MILK_MODE_MIN_STEAM_DURATION_S = 120;
+
+export function milkModeSteamDuration(duration, milkArmed) {
+    return milkArmed && duration > 0 ? Math.max(duration, MILK_MODE_MIN_STEAM_DURATION_S) : duration;
+}
+
+/**
+ * The steam time the user chose, given what the workflow holds. An armed milk
+ * stop raises the workflow's duration to a safety floor, which is not a choice.
+ */
+export function chosenSteamDuration(steam, remembered) {
+    const raisedFromRemembered = steam?.stopAtTemperature > 0 && remembered > 0
+        && milkModeSteamDuration(remembered, true) === steam.duration;
+    return raisedFromRemembered ? remembered : steam?.duration;
+}
+
+export function milkModeDurationPatch(patch, current = {}, rememberedDuration = null) {
+    const armed = (patch.stopAtTemperature ?? current.stopAtTemperature) > 0;
+    const duration = patch.duration ?? current.duration;
+    if (armed) {
+        const floored = milkModeSteamDuration(duration, true);
+        return floored === duration ? patch : { ...patch, duration: floored };
+    }
+    const leavingMilkMode = patch.stopAtTemperature === 0 && patch.duration === undefined && current.stopAtTemperature > 0;
+    const remembered = parseFloat(rememberedDuration);
+    if (leavingMilkMode && current.duration > 0 && remembered > 0 && remembered !== current.duration) {
+        return { ...patch, duration: remembered };
+    }
+    return patch;
+}
+
 /** Lowest steam flow the machine accepts (settings steamFlowInput.min). */
 export const MIN_STEAM_FLOW = 0.4;
 
@@ -157,6 +188,17 @@ export const MIN_STEAM_FLOW = 0.4;
  */
 export function isSteamOff(targetTemperature) {
     return !(typeof targetTemperature === 'number' && targetTemperature >= STEAM_ENABLED_MIN_TEMP);
+}
+
+/**
+ * A Bengle reports a steam duration of 1 for the 0 the off state wrote, so with
+ * the heater off the frame's duration is not a steam time.
+ *
+ * @param {object} frame  a shot-settings frame
+ */
+export function shotSettingsWithSteamOff(frame) {
+    if (num(frame?.targetSteamTemp) === null || !isSteamOff(frame.targetSteamTemp)) return frame;
+    return { ...frame, targetSteamDuration: 0 };
 }
 
 /** The workflow patch that switches the heater off. */
@@ -257,6 +299,34 @@ export function steamDurationWrite(targetTemperature, duration, { rearm = false 
     if (!(value >= MIN_STEAM_DURATION_S)) return 'off';
     if (!isSteamOff(targetTemperature)) return 'write';
     return rearm ? 'rearm' : 'skip';
+}
+
+/**
+ * The steam settings a DYE2 recipe puts on the machine: everything it holds, kept
+ * as one consistent on or off state. A zero left behind in the unit the recipe is
+ * not using (a flow recipe's old time of 0) is not a request to switch off.
+ *
+ * @param {{steamMode?:string, steamTimeS?:*, steamFlowMls?:*, steamTempC?:*}} dv  the recipe's dashboardVariables
+ * @param {boolean} heaterOff  the machine's heater is known to be off now
+ * @param {{temp?:*, duration?:*}} remembered  the shared last-* values
+ */
+export function recipeSteamPatch(dv, heaterOff, remembered = {}) {
+    const mode = dv.steamMode || (dv.steamFlowMls != null ? 'flow' : 'time');
+    const steam = {};
+    if (dv.steamFlowMls != null && (mode === 'flow' || dv.steamFlowMls > 0)) steam.flow = dv.steamFlowMls;
+    const holdsTime = dv.steamTimeS != null && (mode !== 'flow' || dv.steamTimeS > 0);
+    const holdsTemp = dv.steamTempC != null;
+    if ((holdsTime && dv.steamTimeS < MIN_STEAM_DURATION_S) || (holdsTemp && isSteamOff(dv.steamTempC))) {
+        return { ...steam, ...steamOffPatch() };
+    }
+    if (holdsTime) steam.duration = dv.steamTimeS;
+    if (holdsTemp) steam.targetTemperature = dv.steamTempC;
+    if (heaterOff && (holdsTime || holdsTemp)) {
+        const recipe = { tempC: dv.steamTempC, durationS: holdsTime ? dv.steamTimeS : undefined };
+        const { targetTemperature, duration } = steamOnPatch({ recipe, remembered });
+        Object.assign(steam, { targetTemperature, duration });
+    }
+    return steam;
 }
 
 /**

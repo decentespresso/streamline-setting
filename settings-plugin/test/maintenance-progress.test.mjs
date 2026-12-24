@@ -3,17 +3,25 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import {
+    AIR_PURGE_PROCEDURE,
     CLEANING_PROCEDURE,
     DESCALING_PROCEDURE,
     MAINTENANCE_START_TIMEOUT_MS,
+    PISTON_PURGE_PROCEDURE,
     WAKE_TIMEOUT_MS,
     advanceProcedureState,
+    formatElapsed,
     initialProcedureState,
     isAwake,
     isProcedureActive,
+    pistonPurgeVerdict,
     procedureIndicatorView,
     shouldWakeBeforeStart,
     startedProcedureState,
+    steamCoolEnoughToDescale,
+    addCooldownSample,
+    cooldownMinutesLeft,
+    COOLDOWN_MAX_MINUTES,
 } from '../src/app/modules/maintenance-progress.js';
 
 const TICK = 1000;
@@ -202,14 +210,21 @@ test('the wake is only complete once the machine reports a state that is not sle
     assert.equal(isAwake('idle'), true);
     assert.equal(isAwake('heating'), true);
     assert.equal(isAwake('sleeping'), false);
+    assert.equal(isAwake('busy'), false, 'a Bengle reports busy for 23 s while it wakes');
     // Null is a silent socket, not proof of waking — keep waiting instead.
     assert.equal(isAwake(null), false);
     assert.equal(isAwake(undefined), false);
 });
 
+test('a machine still waking does not use up its time to start', () => {
+    const waking = run(startedProcedureState(), { state: 'busy' }, CLEANING_PROCEDURE, (MAINTENANCE_START_TIMEOUT_MS / TICK) * 2);
+    assert.equal(waking.phase, 'waiting');
+    assert.equal(run(waking, { state: 'idle' }, CLEANING_PROCEDURE, MAINTENANCE_START_TIMEOUT_MS / TICK).phase, 'timeout');
+});
+
 test('the wake wait is bounded, so a machine that never reports awake still starts', () => {
-    assert.ok(WAKE_TIMEOUT_MS > 0);
-    assert.ok(WAKE_TIMEOUT_MS < MAINTENANCE_START_TIMEOUT_MS + 10000);
+    assert.ok(WAKE_TIMEOUT_MS > 23000);
+    assert.ok(WAKE_TIMEOUT_MS <= 60000);
 });
 
 // Every user-visible string should be a key the translation sheet already
@@ -231,6 +246,8 @@ test('milestone labels and captions are translation-sheet keys, or declared new'
     const strings = new Set([
         ...CLEANING_PROCEDURE.milestones,
         ...DESCALING_PROCEDURE.milestones,
+        ...AIR_PURGE_PROCEDURE.milestones,
+        ...PISTON_PURGE_PROCEDURE.milestones,
         ...['waiting', 'running', 'done', 'timeout'].map(phase =>
             procedureIndicatorView({ phase, milestone: 0, stale: false }, CLEANING_PROCEDURE).caption),
     ]);
@@ -252,4 +269,146 @@ test('completion does not reuse the shot-history Done rows', () => {
     assert.ok(!captions.includes('Done'), '`Done` is translated for another screen');
     assert.ok(!captions.includes('done'), '`done` is translated for another screen');
     assert.ok(captions.includes('Ready'), 'completion should read Ready');
+});
+
+// A descale must not start against a hot steam boiler. The unknown case is the
+// one worth pinning: machines that report no steam temperature would otherwise
+// never be able to descale.
+test('the steam cooldown gate blocks only a reading that is actually hot', () => {
+    assert.equal(steamCoolEnoughToDescale(90), false);
+    assert.equal(steamCoolEnoughToDescale(60.5), false);
+    assert.equal(steamCoolEnoughToDescale(60), true);
+    assert.equal(steamCoolEnoughToDescale(21), true);
+    assert.equal(steamCoolEnoughToDescale(null), true);
+    assert.equal(steamCoolEnoughToDescale(undefined), true);
+    assert.equal(steamCoolEnoughToDescale(NaN), true);
+});
+
+test('the cooldown estimate only counts down, though the machine reports whole degrees', () => {
+    for (const tau of [15, 32, 45, 57, 70]) {
+        const end = tau * Math.log(128 / 25);
+        let samples = [];
+        let left = COOLDOWN_MAX_MINUTES;
+        for (let second = 0; second < end * 60; second += 1) {
+            const now = second * 1000;
+            const minute = second / 60;
+            samples = addCooldownSample(samples, Math.round(35 + 128 * Math.exp(-minute / tau)), now);
+            const next = cooldownMinutesLeft(samples, now, left);
+            assert.ok(next <= left, `rose from ${left} to ${next}`);
+            left = next;
+            if (minute > 6 && end - minute < COOLDOWN_MAX_MINUTES - 8) {
+                assert.ok(Math.abs(left - (end - minute)) <= Math.max(6, (end - minute) * 0.1), `tau ${tau}, minute ${minute}: said ${left}, was ${end - minute}`);
+            }
+        }
+        assert.ok(left <= 3);
+    }
+});
+
+test('the cooldown estimate stays at the maximum until the fall is measurable', () => {
+    assert.equal(cooldownMinutesLeft([], 0), COOLDOWN_MAX_MINUTES);
+    const flat = addCooldownSample(addCooldownSample([], 150, 0), 150, 600000);
+    assert.equal(cooldownMinutesLeft(flat, 600000), COOLDOWN_MAX_MINUTES);
+    const slow = [{ temperature: 160, at: 0 }, { temperature: 157, at: 300000 }];
+    assert.equal(cooldownMinutesLeft(slow, 300000), COOLDOWN_MAX_MINUTES, 'never three digits');
+});
+
+test('a descale that runs out of water is interrupted, not finished', () => {
+    const midway = run(startedProcedureState(), { state: 'descaling', substate: 'cleaningGroup' }, DESCALING_PROCEDURE);
+    const interrupted = run(midway, { state: 'needsWater' }, DESCALING_PROCEDURE);
+    assert.equal(interrupted.phase, 'interrupted');
+    assert.equal(run(interrupted, { state: 'descaling', substate: 'cleaningStart' }, DESCALING_PROCEDURE).milestone, 0);
+
+    const steaming = run(midway, { state: 'descaling', substate: 'cleaningSteam' }, DESCALING_PROCEDURE);
+    assert.equal(run(steaming, { state: 'needsWater' }, DESCALING_PROCEDURE).phase, 'done');
+    assert.equal(run(midway, { state: 'idle' }, DESCALING_PROCEDURE).phase, 'done');
+});
+
+test('a clean that runs out of water before the flush says so instead of Ready', () => {
+    const soaking = run(startedProcedureState(), { state: 'cleaning', substate: 'cleanSoaking' }, CLEANING_PROCEDURE);
+    const interrupted = run(soaking, { state: 'needsWater' }, CLEANING_PROCEDURE);
+    assert.equal(caption(interrupted, CLEANING_PROCEDURE), 'Out of water');
+    assert.equal(procedureIndicatorView(interrupted, CLEANING_PROCEDURE).tone, 'error');
+    assert.ok(!isProcedureActive(interrupted), 'the button reads Start again');
+
+    const flushing = run(soaking, { state: 'cleaning', substate: 'cleaningGroup' }, CLEANING_PROCEDURE);
+    assert.equal(caption(run(flushing, { state: 'needsWater' }, CLEANING_PROCEDURE), CLEANING_PROCEDURE), 'Ready');
+
+    const purging = run(startedProcedureState(), { state: 'airPurge' }, AIR_PURGE_PROCEDURE);
+    assert.equal(caption(run(purging, { state: 'needsWater' }, AIR_PURGE_PROCEDURE), AIR_PURGE_PROCEDURE), 'Finished');
+});
+
+// Transport mode reports through the same strip as cleaning and descaling, so
+// the captions a user actually sees are pinned here: no toast is left to carry
+// them. What to do once the water is out is said in the confirmation before the
+// run, which is why the end of the strip is the shared completion word.
+test('transport mode runs started -> ongoing -> done on screen', () => {
+    let state = startedProcedureState();
+    assert.equal(caption(state, AIR_PURGE_PROCEDURE), 'Starting');
+
+    state = run(state, { state: 'airPurge' }, AIR_PURGE_PROCEDURE, 3);
+    assert.equal(caption(state, AIR_PURGE_PROCEDURE), 'Now removing water from your espresso machine.');
+    assert.ok(isProcedureActive(state), 'the button reads Stop while the purge runs');
+
+    state = run(state, { state: 'idle' }, AIR_PURGE_PROCEDURE);
+    assert.equal(state.phase, 'done');
+    assert.equal(caption(state, AIR_PURGE_PROCEDURE), 'Finished');
+    assert.equal(procedureIndicatorView(state, AIR_PURGE_PROCEDURE).tone, 'success');
+    assert.ok(!isProcedureActive(state), 'the button reads Start again once it is done');
+
+
+});
+
+// A cycle started again after one finished -- on the machine itself, or by
+// pressing Start twice -- used to carry the completed milestone forward, which
+// is one past the last label: the strip captioned itself `undefined`.
+test('a run that follows a finished one starts the strip over', () => {
+    let state = run(run(startedProcedureState(), { state: 'airPurge' }, AIR_PURGE_PROCEDURE),
+        { state: 'idle' }, AIR_PURGE_PROCEDURE);
+    assert.equal(state.phase, 'done');
+
+    state = run(state, { state: 'airPurge' }, AIR_PURGE_PROCEDURE, 2);
+    assert.equal(state.phase, 'running');
+    assert.equal(caption(state, AIR_PURGE_PROCEDURE), 'Now removing water from your espresso machine.');
+
+    let clean = run(run(startedProcedureState(), { state: 'cleaning', substate: 'cleanSoaking' }, CLEANING_PROCEDURE),
+        { state: 'idle' }, CLEANING_PROCEDURE);
+    assert.equal(clean.phase, 'done');
+    clean = run(clean, { state: 'cleaning', substate: 'cleaningStart' }, CLEANING_PROCEDURE);
+    assert.equal(caption(clean, CLEANING_PROCEDURE), 'Starting');
+});
+
+test('pump purge walks Starting -> Filling -> Purging -> Flush and never rewinds on a repeated stage', () => {
+    const p = PISTON_PURGE_PROCEDURE;
+    let state = startedProcedureState();
+    assert.equal(caption(state, p), 'Starting');
+
+    const seen = [];
+    for (const substate of ['purgeCheck', 'purgeOpen', 'purgeFill', 'purgeFast', 'purgeBottom',
+        'purgeRetractM1', 'purgeWalkM1', 'purgeSeatM1', 'purgeFill', 'purgeRetractM2', 'purgeSeatM2',
+        'purgeRetractSlow', 'purgeFlush', 'purgeDone', 'purgeUnknown']) {
+        state = run(state, { state: 'pistonPurge', substate }, p);
+        seen.push(caption(state, p));
+    }
+    assert.deepEqual([...new Set(seen)], ['Starting', 'Filling', 'Purging', 'Flush']);
+    assert.equal(seen[8], 'Purging', 'a repeated fill stage keeps the strip on Purging');
+
+    state = run(state, { state: 'idle' }, p);
+    assert.equal(state.phase, 'done');
+    assert.equal(caption(state, p), 'Finished');
+});
+
+test('only a fresh clear with a Done result counts as a cleared pump purge', () => {
+    assert.equal(pistonPurgeVerdict({ required: false, lastResult: 1 }), 'cleared');
+    assert.equal(pistonPurgeVerdict({ required: true, lastResult: 1 }), 'pending', 'still parking');
+    assert.equal(pistonPurgeVerdict({ required: false, lastResult: 0 }), 'pending');
+    assert.equal(pistonPurgeVerdict({ required: true, lastResult: 12 }), 'failed');
+    assert.equal(pistonPurgeVerdict({ required: false, lastResult: 3 }), 'failed', 'stopped is not a finish');
+    assert.equal(pistonPurgeVerdict({ required: false, lastResult: 99 }), 'pending', 'unknown code is not success');
+    assert.equal(pistonPurgeVerdict(null), 'pending');
+});
+
+test('the purge timer reads m:ss', () => {
+    assert.equal(formatElapsed(0), '0:00');
+    assert.equal(formatElapsed(65_400), '1:05');
+    assert.equal(formatElapsed(-5), '0:00');
 });

@@ -53,16 +53,13 @@ export const SYNCED_KEYS = [
     'screensaverDateFormat',
     'blackScreenSaver',
     'screensaverShowClock',
+    'sleepExitEnabled',
     'wakeLockEnabled',
     'wakeProfileEnabled',
     'wakeProfileId',
     'waterTankUnit',
     'waterRefillLevel',
     'keyboardBindings',
-    // Settings > Connections > Grinder: whether the Grind tile follows the
-    // grinder and whether it may set it (src/modules/grinder-runtime.js).
-    'grinder-follow',
-    'grinder-send',
     'streamline.steamStopMode',
     'streamline.steamStopModeFallback',
     'streamline.cupWarmerTarget',
@@ -70,7 +67,7 @@ export const SYNCED_KEYS = [
     'streamline.dyeStripMode',
     'streamline.ecoSteam',
     'streamline.touchSound',
-    'streamline.ledSequences',
+    'streamline.steamPurgeDefault',
     'streamline.settings.location',
     'tempUnit',
     // Main-page quick presets. The values the buttons SET are Decaid's, but the
@@ -99,6 +96,7 @@ const synced = new Set(SYNCED_KEYS);
 export const SYNCED_PREFIXES = [
     'plugin-stepsize:',        // src/modules/ui.js, STEPSIZE_KEY(field)
     'plugin-mode-presets:',    // src/modules/plugin-tile-modes.js, editsKey()
+    'plugin-surface-place:',   // src/modules/plugin-surfaces.js, placementKey()
 ];
 
 export function isSynced(key) {
@@ -307,9 +305,8 @@ export const RESTORE_HANDLED_KEYS = [
 // localStorage was wiped too, so everything painted as stock defaults) leaves
 // anything not in RESTORE_HANDLED_KEYS showing defaults for the whole session.
 // A per-key re-apply registry was rejected: initScaling()/initEcoSteam() bind
-// listeners on every call, initUnits() lets an IndexedDB copy outrank
-// localStorage, and it would only cover keys someone remembered. One reload
-// re-boots from the now-hydrated localStorage and covers all of them.
+// listeners on every call, and it would only cover keys someone remembered.
+// One reload re-boots from the now-hydrated localStorage and covers all of them.
 // Every guard exists so the reload can never cost the user anything:
 //  - applied: nothing unhandled changed, so there is nothing to fix.
 //  - armed: the user has not touched the page yet, so no input is lost.
@@ -454,7 +451,11 @@ async function boot() {
             if (applied.language) {
                 await import('./i18n.js')
                     .then(({ setLanguage, getCurrentLanguage }) =>
-                        getCurrentLanguage() === applied.language ? null : setLanguage(applied.language))
+                        // Not a fresh choice: this is a stored value whose
+                        // provenance is the same unknown as the local one, and
+                        // an `en` written as a boot default by an older build
+                        // must not pin English (see preferredLanguage).
+                        getCurrentLanguage() === applied.language ? null : setLanguage(applied.language, { chosen: false }))
                     .catch(e => logger.info(`late language restore failed: ${e.message}`));
             }
             // Flag first, so a failed or repeated reload can never loop.

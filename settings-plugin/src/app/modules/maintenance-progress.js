@@ -64,6 +64,7 @@ export const CLEANING_PROCEDURE = Object.freeze({
         if (substate === 'cleaningGroup') return previous >= 2 ? 3 : 1;
         return previous;
     },
+    interruptedBy: 'needsWater',
 });
 
 /**
@@ -84,6 +85,7 @@ export const DESCALING_PROCEDURE = Object.freeze({
         if (substate === 'cleaningSteam') return 2;
         return previous;
     },
+    interruptedBy: 'needsWater',
 });
 
 /**
@@ -96,7 +98,53 @@ export const AIR_PURGE_PROCEDURE = Object.freeze({
     state: 'airPurge',
     milestones: Object.freeze(['Starting', 'Now removing water from your espresso machine.']),
     milestoneFor() { return 1; },
+    doneCaption: 'Finished',
 });
+
+const PURGE_MILESTONE_BY_SUBSTATE = Object.freeze({
+    purgeCheck: 0,
+    purgeOpen: 0,
+    purgeFill: 1,
+    purgeFast: 1,
+    purgeBottom: 1,
+    purgeRetractM1: 2,
+    purgeWalkM1: 2,
+    purgeSeatM1: 2,
+    purgeRetractM2: 2,
+    purgeWalkM2: 2,
+    purgeSeatM2: 2,
+    purgeRetractSlow: 2,
+    purgeFlush: 3,
+    purgeDone: 3,
+});
+
+export const PISTON_PURGE_PROCEDURE = Object.freeze({
+    state: 'pistonPurge',
+    milestones: Object.freeze(['Starting', 'Filling', 'Purging', 'Flush']),
+    milestoneFor(substate, previous) {
+        return PURGE_MILESTONE_BY_SUBSTATE[substate] ?? previous;
+    },
+    doneCaption: 'Finished',
+    showLabels: true,
+    showElapsed: true,
+});
+
+export const PISTON_PURGE_DONE = 1;
+const PISTON_PURGE_FAILURES = new Set([2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+
+export const PISTON_PURGE_SETTLE_MS = 30000;
+
+export function pistonPurgeVerdict(status) {
+    if (!status) return 'pending';
+    if (status.required === false && status.lastResult === PISTON_PURGE_DONE) return 'cleared';
+    if (PISTON_PURGE_FAILURES.has(status.lastResult)) return 'failed';
+    return 'pending';
+}
+
+export function formatElapsed(ms) {
+    const seconds = Math.max(0, Math.floor(ms / 1000));
+    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
 
 /** Nothing has been started, and nothing observed. */
 export function initialProcedureState() {
@@ -136,7 +184,7 @@ export function advanceProcedureState(previous, frame, procedure) {
         // the strip the user is watching. A run that starts after one finished is
         // the exception -- carrying the completed milestone forward would index
         // past the last label and caption the strip `undefined`.
-        const from = prev.phase === 'done' ? 0 : Math.max(prev.milestone, 0);
+        const from = prev.phase === 'done' || prev.phase === 'interrupted' ? 0 : Math.max(prev.milestone, 0);
         const last = procedure.milestones.length - 1;
         const milestone = Math.min(last, Math.max(from, procedure.milestoneFor(substate, from)));
         if (prev.phase === 'running' && milestone === prev.milestone && !prev.stale) return prev;
@@ -145,6 +193,10 @@ export function advanceProcedureState(previous, frame, procedure) {
 
     // Was running on the previous frame, is not now: the firmware finished.
     if (prev.phase === 'running') {
+        const last = procedure.milestones.length - 1;
+        if (state === procedure.interruptedBy && prev.milestone < last) {
+            return { ...prev, phase: 'interrupted', stale: false };
+        }
         return {
             phase: 'done',
             milestone: procedure.milestones.length,
@@ -157,8 +209,8 @@ export function advanceProcedureState(previous, frame, procedure) {
     if (prev.phase !== 'waiting') return prev.stale ? { ...prev, stale: false } : prev;
 
     // Count only frames we could actually see, so time spent waiting on the
-    // socket does not burn the machine's window to enter the state.
-    const waitedMs = prev.waitedMs + tickMs;
+    // socket or on a waking machine does not burn its window to enter the state.
+    const waitedMs = prev.waitedMs + (state === 'busy' ? 0 : tickMs);
     if (waitedMs >= MAINTENANCE_START_TIMEOUT_MS) {
         return { phase: 'timeout', milestone: -1, entered: false, stale: false, waitedMs };
     }
@@ -177,9 +229,6 @@ export function isProcedureActive(procedureState) {
  */
 export const DESCALE_STEAM_MAX_C = 60;
 
-/** How long to wait for the steam boiler to fall before giving up on a descale. */
-export const STEAM_COOLDOWN_TIMEOUT_MS = 20 * 60 * 1000;
-
 /**
  * Whether the steam boiler is cool enough to descale.
  *
@@ -192,8 +241,36 @@ export function steamCoolEnoughToDescale(steamTemperature) {
         || steamTemperature <= DESCALE_STEAM_MAX_C;
 }
 
-/** How long to give the machine to leave `sleeping` before starting anyway. */
-export const WAKE_TIMEOUT_MS = 15000;
+export const COOLDOWN_MAX_MINUTES = 135;
+const COOLDOWN_AMBIENT_C = 35;
+const COOLDOWN_WINDOW_MS = 10 * 60 * 1000;
+const COOLDOWN_MIN_SPAN_MS = 2 * 60 * 1000;
+const COOLDOWN_MIN_DROP_C = 3;
+
+/**
+ * The machine reports whole degrees, so only the moment a new low appears says
+ * how fast it is cooling. Repeats in between are dropped.
+ */
+export function addCooldownSample(samples, temperature, now) {
+    if (samples.length && temperature >= samples[samples.length - 1].temperature) return samples;
+    return [...samples.filter(sample => now - sample.at <= COOLDOWN_WINDOW_MS), { temperature, at: now }];
+}
+
+/** Minutes until the boiler is cool enough, fitted to its recent fall. Never more than `previous`. */
+export function cooldownMinutesLeft(samples, now, previous = COOLDOWN_MAX_MINUTES) {
+    if (samples.length < 2) return previous;
+    const first = samples[0];
+    const last = samples[samples.length - 1];
+    const span = last.at - first.at;
+    if (span < COOLDOWN_MIN_SPAN_MS || first.temperature - last.temperature < COOLDOWN_MIN_DROP_C) return previous;
+    const above = temperature => temperature - COOLDOWN_AMBIENT_C;
+    const rate = Math.log(above(first.temperature) / above(last.temperature)) / span;
+    const left = Math.log(above(last.temperature) / above(DESCALE_STEAM_MAX_C)) / rate - (now - last.at);
+    return Math.min(previous, Math.max(1, Math.ceil(left / 60000)));
+}
+
+/** How long to give the machine to wake before starting anyway. A Bengle takes about 23 s. */
+export const WAKE_TIMEOUT_MS = 35000;
 
 /**
  * Whether to send a wake before the start request.
@@ -206,9 +283,9 @@ export function shouldWakeBeforeStart(state) {
     return state === 'sleeping';
 }
 
-/** True once the machine has left sleep — the wake landed. */
+/** True once the wake has finished. A waking machine reports `busy` until it can take a request. */
 export function isAwake(state) {
-    return state != null && state !== 'sleeping';
+    return state != null && state !== 'sleeping' && state !== 'busy';
 }
 
 /**
@@ -239,7 +316,9 @@ export function procedureIndicatorView(procedureState, procedure) {
         case 'running':
             return { ...base, caption: procedure.milestones[milestone], tone: 'progress' };
         case 'done':
-            return { ...base, caption: 'Ready', tone: 'success' };
+            return { ...base, caption: procedure.doneCaption ?? 'Ready', tone: 'success' };
+        case 'interrupted':
+            return { ...base, caption: 'Out of water', tone: 'error' };
         default:
             return { ...base, caption: 'The machine did not start. Check that it is awake and connected.', tone: 'error' };
     }

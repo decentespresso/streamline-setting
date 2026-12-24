@@ -12,6 +12,7 @@ import {
     searchTokens,
     highlightTokens,
     textFromHtml,
+    isPlaceholderRender,
 } from '../src/app/modules/settings-search.js';
 
 const MARK = (t) => `<mark class="bg-yellow-300 text-black">${t}</mark>`;
@@ -181,4 +182,54 @@ test('page text makes on-screen copy findable', () => {
     assert.equal(subcategoryMatches(subcat, 'history'), true);
     assert.equal(subcategoryMatches(subcat, 'idle machine'), true);
     assert.equal(subcategoryMatches({ name: 'Shot Uploader' }, 'history'), false);
+});
+
+test('Bengle-only page text waits for the model and other machines never render it', () => {
+    const settingsSource = readFileSync(SETTINGS_JS, 'utf8');
+    const start = settingsSource.indexOf('function indexSettingsPageText()');
+    const source = settingsSource.slice(start, settingsSource.indexOf('\n}\n', start) + 2);
+    const settingsTree = { calibration: { subcategories: [
+        { id: 'general', settingsCategory: 'general' },
+        { id: 'loadcell', settingsCategory: 'calib_loadcell', bengleOnly: true },
+    ] } };
+    const rendered = [];
+    let bengle = false;
+    let placeholder = false;
+    const indexSettingsPageText = new Function(
+        'settingsTree', 'isBengleMachine', 'textFromHtml', 'isPlaceholderRender', 'renderSettingsContent', 'logger',
+        `${source}\nreturn indexSettingsPageText;`,
+    )(settingsTree, () => bengle, textFromHtml, isPlaceholderRender, (category) => {
+        rendered.push(category);
+        return placeholder ? `<div role="status">Loading settings...</div>` : `<p>${category} text</p>`;
+    }, { debug() {} });
+
+    indexSettingsPageText();
+    indexSettingsPageText();
+    assert.deepEqual(rendered, ['general']);
+
+    // A page whose machine state has not arrived yet renders its loading
+    // placeholder: indexed as nothing, and retried on the next pass.
+    bengle = true;
+    placeholder = true;
+    indexSettingsPageText();
+    assert.deepEqual(rendered, ['general', 'calib_loadcell']);
+    assert.equal(settingsTree.calibration.subcategories[1].pageText, undefined);
+
+    placeholder = false;
+    indexSettingsPageText();
+    assert.deepEqual(rendered, ['general', 'calib_loadcell', 'calib_loadcell']);
+    assert.equal(settingsTree.calibration.subcategories[1].pageText, 'calib_loadcell text');
+
+    assert.match(settingsSource, /preloadSettings\(\)\.then\(\(\) => \{\s*if \(document\.getElementById\('settings-search'\)\) indexSettingsPageText\(\);/);
+});
+
+test('a loading or error page is never indexed as its own vocabulary', () => {
+    const loading = '<div role="status" aria-busy="true"><p>Cup Warmer</p><div>Loading settings...</div></div>';
+    const error = '<div role="alert"><p>Cup Warmer</p><div>Failed to load settings: offline</div></div>';
+    assert.equal(isPlaceholderRender(loading), true);
+    assert.equal(isPlaceholderRender(error), true);
+    // The real page carries no landmark role, so it indexes normally.
+    assert.equal(isPlaceholderRender('<div class="flex"><p>Pre-warm before wake-up</p></div>'), false);
+    assert.equal(isPlaceholderRender(''), false);
+    assert.equal(isPlaceholderRender(null), false);
 });

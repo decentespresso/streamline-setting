@@ -18,7 +18,7 @@ import { SETTINGS_TREE } from "../app/settings-tree";
 
 const NAV_BTN_CLASS =
   "settings-nav-btn w-full text-left px-4 py-3 rounded-lg text-[24px] " +
-  "text-[#959595] hover:text-white hover:bg-[#2c4a7a] flex items-center";
+  "text-[#959595]";
 
 function mainCategoryNav(): string {
   return Object.entries(SETTINGS_TREE)
@@ -75,10 +75,10 @@ export function renderSettingsPage(request: HttpRequest): HttpResponse {
       <div id="settings-body" class="flex flex-1 min-h-0">
         <div
           id="left-panel"
-          class="h-full flex flex-col border-r border-base-300 bg-[var(--box-color)]"
+          class="h-full flex flex-col bg-[var(--box-color)]"
           style="width: 796px; flex-shrink: 0;"
         >
-          <div class="p-6 border-b border-base-300">
+          <div id="settings-search-header" class="p-6 border-b border-[var(--border-primary)]">
             <div class="relative">
               <input
                 type="search"
@@ -124,7 +124,7 @@ export function renderSettingsPage(request: HttpRequest): HttpResponse {
             </div>
             <div
               id="sub-categories-separator"
-              class="cursor-col-resize w-px bg-gray-400 hover:bg-blue-500 h-full"
+              class="cursor-col-resize w-px bg-[var(--border-color)] hover:bg-blue-500 h-full"
               aria-hidden="true"
             ></div>
             <div
@@ -140,7 +140,7 @@ export function renderSettingsPage(request: HttpRequest): HttpResponse {
 
         <div
           id="separator"
-          class="cursor-col-resize w-px bg-gray-300 hover:bg-blue-500 transition-colors z-10 h-full"
+          class="cursor-col-resize w-px bg-[var(--border-color)] hover:bg-blue-500 transition-colors z-10 h-full"
           aria-hidden="true"
         ></div>
 
@@ -152,8 +152,8 @@ export function renderSettingsPage(request: HttpRequest): HttpResponse {
         >
           <div id="settings-content-area" class="flex-grow">
             <div class="flex flex-col items-center justify-center h-full text-center p-8">
-              <p class="text-[var(--text-primary)] text-[28px]" aria-live="polite">
-                Loading Settings...
+              <p class="text-[var(--text-primary)] text-[24px]" aria-live="polite" data-i18n-key="Loading settings...">
+                Loading settings...
               </p>
             </div>
           </div>

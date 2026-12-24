@@ -6,6 +6,7 @@ import ReconnectingWebSocket from './reconnecting-websocket.js';
 import { API_BASE_URL, WS_BASE_URL } from '../api-base.js';
 import { logger ,setDebug} from './logger.js';
 import { createSocketSlot, RECONNECT_POLICY } from './socket-slot.js';
+import { PLUGIN_MANAGEMENT_PROBE_KEY, pluginManagementProbeTarget } from '../plugin-view.js';
 import { decideResync } from './resync-policy.js';
 import { createScaleSampleBuffer } from './calibrated-steam.js';
 import { clampAutoSteamSettings } from './auto-steam-safety.js';
@@ -15,7 +16,7 @@ import { deriveDisplayAction, isScreensaverSuppressed } from './screensaver-poli
 import { parseSse } from './derek-stream.js';
 import { assertDeclaredFields, workflowPatchKeys } from './workflow-fields.js';
 import { selectedRecipeSteam } from './dye-selection.js';
-import { isSteamOff, steamOffPatch, steamOnPatch, steamDurationWrite, MIN_STEAM_DURATION_S } from './steam-mode.js';
+import { isSteamOff, steamOffPatch, steamOnPatch, steamDurationWrite, MIN_STEAM_DURATION_S, milkModeDurationPatch, chosenSteamDuration } from './steam-mode.js';
 import {
     SAVER_BRIGHTNESS_KEY, SAVER_BRIGHTNESS_CUSTOM_KEY,
     resolveSaverBrightness, parseSaverBrightnessSetting,
@@ -52,6 +53,7 @@ export const MachineState = {
     BOOTING: 'booting',
     BUSY: 'busy',
     IDLE: 'idle',
+    SCHED_IDLE: 'schedIdle',
     SLEEPING: 'sleeping',
     HEATING: 'heating',
     PREHEATING: 'preheating',
@@ -237,30 +239,6 @@ export async function disconnectDevice(deviceId) {
     if (!response.ok) throw new Error(`Failed to disconnect device ${deviceId}`);
 }
 
-/** PUT /grinder/setting. The grinder's own setting string; throws when it is refused. */
-export async function setGrinderSetting(setting) {
-    const response = await fetch(`${API_BASE_URL}/grinder/setting`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ setting: String(setting) }),
-    });
-    if (!response.ok) throw new Error(`Grinder refused the setting (${response.status})`);
-}
-
-/**
- * ws/v1/grinder/snapshot. The socket stays open and silent while no grinder is
- * connected and sends the current snapshot on every (re)connect, so `onOpen` is the
- * moment to forget what was last seen. Returns { close }.
- */
-export function connectGrinderSnapshot(onSnapshot, onOpen = null) {
-    const socket = new ReconnectingWebSocket(`${WS_BASE_URL}/grinder/snapshot`, [], { ...RECONNECT_POLICY.background });
-    socket.onopen = () => { if (onOpen) onOpen(); };
-    socket.onmessage = (event) => {
-        try { onSnapshot(JSON.parse(event.data)); } catch (error) { logger.warn('Bad grinder snapshot:', error); }
-    };
-    return { close: () => socket.close() };
-}
-
 // ── Sensors (Bengle milk probe et al.) ──────────────────────────────────────
 // GET /api/v1/sensors lists devices currently registered on the sensor bus
 // (e.g. a Bengle's onboard milk probe, auto-registered by reaprime's
@@ -304,11 +282,12 @@ const SCAN_RESPONSE_BUDGET_MS = 20000;
  * give up by timing out is the freshness of the returned list, so fall back to the
  * device list as it stands — which the scan has been updating all along.
  */
-export async function scanForDevices({ timeoutMs = SCAN_RESPONSE_BUDGET_MS } = {}) {
+export async function scanForDevices({ timeoutMs = SCAN_RESPONSE_BUDGET_MS, connect = true } = {}) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-        const response = await fetch(`${API_BASE_URL}/devices/scan`, { signal: controller.signal });
+        const query = connect ? '' : '?connect=false';
+        const response = await fetch(`${API_BASE_URL}/devices/scan${query}`, { signal: controller.signal });
         if (!response.ok) {
             throw new Error('Failed to scan for devices');
         }
@@ -414,6 +393,21 @@ export async function getScaleCalibrationState() {
     if (!response.ok) {
         throw new Error(`Failed to read scale calibration state. Status: ${response.status}`);
     }
+    return await response.json();
+}
+
+/** GET /machine/capabilities -> string[]; empty on a plain DE1. */
+export async function getMachineCapabilities() {
+    const response = await fetch(`${API_BASE_URL}/machine/capabilities`);
+    if (!response.ok) throw new Error(`Failed to read machine capabilities. Status: ${response.status}`);
+    const { capabilities } = await response.json();
+    return Array.isArray(capabilities) ? capabilities : [];
+}
+
+/** GET /machine/pistonPurge -> { required, cause, stage, lastResult }. 404 when unsupported. */
+export async function getPistonPurgeStatus() {
+    const response = await fetch(`${API_BASE_URL}/machine/pistonPurge`);
+    if (!response.ok) throw new Error(`Failed to read pump purge status. Status: ${response.status}`);
     return await response.json();
 }
 
@@ -666,8 +660,12 @@ const addressedScaleSocketSlot = createSocketSlot('addressed scale snapshot');
 
 /** Stream raw snapshots for one explicitly selected scale (primary or auxiliary). */
 export function connectAddressedScaleWebSocket(deviceId, onData, onReconnect, onDisconnect) {
+    return openAddressedScaleSocket(addressedScaleSocketSlot, deviceId, onData, onReconnect, onDisconnect);
+}
+
+function openAddressedScaleSocket(slot, deviceId, onData, onReconnect, onDisconnect) {
     if (!String(deviceId || '').trim()) throw new Error('Invalid scale selection');
-    const socket = addressedScaleSocketSlot.replace(() => new ReconnectingWebSocket(
+    const socket = slot.replace(() => new ReconnectingWebSocket(
         `${WS_BASE_URL}/scales/${encodeURIComponent(String(deviceId))}/snapshot`,
         [],
         { ...RECONNECT_POLICY.standard },
@@ -691,6 +689,25 @@ export function connectAddressedScaleWebSocket(deviceId, onData, onReconnect, on
 
 export function closeAddressedScaleWebSocket() {
     addressedScaleSocketSlot.close();
+}
+
+const scaleBatterySocketSlots = new Map();
+
+export function syncScaleBatteryWebSockets(deviceIds, onBattery) {
+    const wanted = new Set(deviceIds.map(String).filter(id => id.trim()));
+    for (const [id, slot] of scaleBatterySocketSlots) {
+        if (wanted.has(id)) continue;
+        slot.close();
+        scaleBatterySocketSlots.delete(id);
+    }
+    for (const id of wanted) {
+        if (scaleBatterySocketSlots.has(id)) continue;
+        const slot = createSocketSlot(`scale ${id} battery`);
+        scaleBatterySocketSlots.set(id, slot);
+        openAddressedScaleSocket(slot, id, data => {
+            if (Number.isFinite(data?.batteryLevel)) onBattery(id, data.batteryLevel);
+        });
+    }
 }
 
 export function connectScaleWebSocket(onData, onReconnect, onDisconnect) {
@@ -996,6 +1013,7 @@ function subscribeConnectionChanges(type, listener) {
     const identity = data => JSON.stringify((data?.devices || []).filter(device => device.type === type && device.state === 'connected').map(device => device.id).sort());
     let previous = identity(lastDeviceData);
     const onData = data => {
+        if (!Array.isArray(data?.devices)) return;
         const next = identity(data);
         if (next !== previous) { previous = next; listener(); }
     };
@@ -1037,7 +1055,7 @@ export function connectDeviceWebSocket(onData, onReconnect, onDisconnect, onErro
     deviceWebSocket.onmessage = (event) => {
         try {
             const data = JSON.parse(event.data);
-            lastDeviceData = data;
+            if (Array.isArray(data.devices)) lastDeviceData = data;
             const err = data.connectionStatus?.error;
             deviceDataListeners.forEach((fn) => {
                 try { fn(data); } catch (e) { logger.error('Device data listener failed:', e); }
@@ -1116,6 +1134,10 @@ export function awaitDeviceConnectResult(deviceId, timeoutMs = 20000) {
         const listener = (data) => {
             if (data?.operation === 'connect' && data?.deviceId === deviceId) {
                 finish(data);
+                return;
+            }
+            if (data?.error && !Array.isArray(data?.devices)) {
+                finish({ deviceId, operation: 'connect', outcome: 'failed', error: String(data.error) });
             }
         };
         const timer = setTimeout(() => finish(null), timeoutMs);
@@ -1642,6 +1664,8 @@ export async function getWorkflow() {
 // PUT /workflow requests on the wire. The dashboard's read-back waits for zero so
 // it never paints a value older than a write that has not landed yet.
 let workflowWritesInFlight = 0;
+let workflowWritesStarted = 0;
+export function getWorkflowWriteCount() { return workflowWritesStarted; }
 export function hasWorkflowWriteInFlight() { return workflowWritesInFlight > 0; }
 
 // The scale's latest weight, kept here so a plugin's "use the scale as the dose" tap can
@@ -1661,6 +1685,7 @@ export function getEspressoEndedAt() { return espressoEndedAt; }
 export async function updateWorkflow(data, writer) {
     assertDeclaredFields(writer, data);
     workflowWritesInFlight += 1;
+    workflowWritesStarted += 1;
     try {
         return await putWorkflow(data, writer);
     } finally {
@@ -1757,8 +1782,13 @@ export function onWorkflowUpdated(listener) {
 export async function setMachineState(newState) {
     const response = await fetch(`${API_BASE_URL}/machine/state/${newState}`, {
         method: 'PUT',
+    }).catch((error) => {
+        ui.showToast('Disconnected', 4000, 'error');
+        throw error;
     });
     if (!response.ok) {
+        const refusal = response.status === 400 ? await response.json().catch(() => null) : null;
+        if (refusal?.type === 'block_no_scale') ui.showToast('No scale connected — shot blocked', 4000, 'error');
         throw new Error(`Failed to set machine state to ${newState}`);
     }
     return response;
@@ -1924,6 +1954,10 @@ export async function resyncIfDrifted(key, fetchedValue, pushFn) {
         remembered, observed: fetchedValue, pending, lastPush: lastOwnPush.get(key), now: Date.now(),
     });
     if (decision.action === 'adopt') {
+        if (key === STEAM_DURATION_LAST_VALUE_KEY) {
+            const { stopAtTemperature } = (await getWorkflow().catch(() => null))?.steamSettings ?? {};
+            if (chosenSteamDuration({ duration: decision.value, stopAtTemperature }, remembered) === remembered) return null;
+        }
         await persistSharedValue(key, decision.value);
         return null;
     }
@@ -1965,8 +1999,13 @@ async function pushRemembered(key, value, send) {
     return result;
 }
 
+export async function recordSavedValue(key, value) {
+    lastOwnPush.set(key, { value, at: Date.now() });
+    await Promise.all([persistLastValue(pendingPushKey(key), null), persistSharedValue(key, value)]);
+}
+
 export async function setTargetHotWaterVolume(volume) {
-    const value = parseFloat(volume);
+    const value = Math.min(255, parseFloat(volume));
     return pushRemembered(HOT_WATER_VOLUME_LAST_VALUE_KEY, value, () => updateWorkflow({ hotWaterData: { volume: value } }, 'api.hotWater'));
 }
 
@@ -2014,7 +2053,10 @@ async function steamHeaterFor(on) {
     const current = (await getWorkflow().catch(() => null))?.steamSettings ?? {};
     if (!on) {
         if (current.targetTemperature > 0) await persistSharedValue(STEAM_TEMP_LAST_VALUE_KEY, current.targetTemperature);
-        if (current.duration > 0) await persistSharedValue(STEAM_DURATION_LAST_VALUE_KEY, current.duration);
+        if (current.duration > 0) {
+            const remembered = current.stopAtTemperature > 0 ? await readSharedValue(STEAM_DURATION_LAST_VALUE_KEY) : null;
+            await persistSharedValue(STEAM_DURATION_LAST_VALUE_KEY, chosenSteamDuration(current, remembered));
+        }
         return steamOffPatch();
     }
     // Re-arm only from off. A temperature already above 0 was set by the user or
@@ -2070,11 +2112,18 @@ export async function setTargetSteamDuration(duration, { rearm = false } = {}) {
             // steamSettings.duration (workflow-fields.js).
             const patch = await steamHeaterFor(true);
             return pushRemembered(STEAM_DURATION_LAST_VALUE_KEY, value, async () =>
-                updateWorkflow({ steamSettings: { ...patch, duration: value } }, 'api.steamHeater'));
+                updateWorkflow({ steamSettings: await withMilkModeDuration({ ...patch, duration: value }) }, 'api.steamHeater'));
         }
         default:
-            return pushRemembered(STEAM_DURATION_LAST_VALUE_KEY, value, async () => updateWorkflow({ steamSettings: { duration: value } }, 'api.steamDuration'));
+            return pushRemembered(STEAM_DURATION_LAST_VALUE_KEY, value, async () => updateWorkflow({ steamSettings: await withMilkModeDuration({ duration: value }) }, 'api.steamDuration'));
     }
+}
+
+export async function withMilkModeDuration(steamPatch) {
+    const current = (await getWorkflow().catch(() => null))?.steamSettings ?? {};
+    const leaving = steamPatch.stopAtTemperature === 0 && current.stopAtTemperature > 0;
+    const remembered = leaving ? await readSharedValue(STEAM_DURATION_LAST_VALUE_KEY).catch(() => null) : null;
+    return milkModeDurationPatch(steamPatch, current, remembered);
 }
 
 export function isAutoSteamActive() {
@@ -2133,7 +2182,7 @@ export async function setStopAtTemperature(celsius) {
     // persisting it would erase the temperature they tuned; the armed/off
     // state itself is skin-local (streamline.steamStopMode), not a KV value.
     // KV first, machine second, for the same reason as setTargetSteamDuration.
-    const send = () => updateWorkflow({ steamSettings: { stopAtTemperature: value } }, 'api.steamStopAt');
+    const send = async () => updateWorkflow({ steamSettings: await withMilkModeDuration({ stopAtTemperature: value }) }, 'api.steamStopAt');
     return value > 0 ? pushRemembered(MILK_STOP_LAST_VALUE_KEY, value, send) : send();
 }
 
@@ -2193,32 +2242,71 @@ export async function getMachineState() {
 }
 
 // ── Bengle: cup warmer ──────────────────────────────────────────────────────
-// GET returns { temperature, currentTemperature?, prewarmEnabled?,
-// prewarmLeadMinutes?, prewarmActive? }. `temperature` is the SETPOINT in °C
-// (0 = off) — the field name reads like a measurement but it is a MatSetPoint
-// read-back. `currentTemperature` is the live mat temperature in °C, null when
-// the firmware has no valid reading, and ABSENT entirely on older reaprime
-// builds. PUT accepts { temperature } (0–80). 404 on a non-Bengle. There is no
-// separate enable field (firmware CupWarmerMode is not exposed), so temperature
-// 0 is the "off" signal.
+// Two endpoints on the machine, one state object in the skin.
 //
-// The three `prewarm*` fields are the FIRMWARE-owned scheduled pre-warm; all
-// three are null on firmware without the registers ("unavailable" — see
-// cup-warmer.js). `prewarmActive` is read-only status and is ignored in a PUT.
+// GET /machine/cupWarmer → { temperature, enabled, currentTemperature }.
+// `temperature` is the SETPOINT in °C (0 = off) — the field name reads like a
+// measurement but it is a MatSetPoint read-back. `enabled` is the firmware's
+// RAM-only CupWarmerMode, so the mat heats only when `enabled && temperature > 0`;
+// it is ABSENT on older reaprime builds, where temperature alone is the signal.
+// `currentTemperature` is the live mat temperature in °C, null with no valid
+// firmware reading, and absent on older builds.
+//
+// GET /machine/cupWarmer/preheat → { enabled, leadMinutes, active }: the
+// FIRMWARE-owned scheduled pre-warm. Merged into the same state object as
+// prewarmEnabled / prewarmLeadMinutes / prewarmActive, left ABSENT when the
+// endpoint is missing or fails, which cup-warmer.js reads as "unavailable".
+//
+// Both 404 on a non-Bengle.
 export async function getCupWarmer() {
     const response = await fetch(`${API_BASE_URL}/machine/cupWarmer`);
     if (!response.ok) throw new Error(`Failed to get cup warmer (status ${response.status})`);
-    return response.json();
+    const state = await response.json();
+    return { ...state, ...(await readCupWarmerPrewarm()) };
 }
 
-export async function setCupWarmer(temperature) {
+async function readCupWarmerPrewarm() {
+    try {
+        const response = await fetch(`${API_BASE_URL}/machine/cupWarmer/preheat`);
+        if (!response.ok) return {};
+        const preheat = await response.json();
+        if (typeof preheat?.enabled !== 'boolean') return {};
+        return {
+            prewarmEnabled: preheat.enabled,
+            prewarmLeadMinutes: preheat.leadMinutes,
+            prewarmActive: preheat.active === true,
+        };
+    } catch (e) {
+        return {};
+    }
+}
+
+/**
+ * Turn the mat on at `temperature` °C, or off with `temperature` 0.
+ *
+ * Off is sent as `{ enabled: false }`, NOT as setpoint 0: the scheduled
+ * pre-warm needs a non-zero setpoint to heat towards while manual mode is off,
+ * and a 0 would destroy it.
+ */
+export function setCupWarmer(temperature) {
+    return putCupWarmer(temperature > 0 ? { temperature, enabled: true } : { enabled: false });
+}
+
+/**
+ * Change the setpoint of a mat that is off. `enabled: false` is required:
+ * Decaid turns the mat on when a temperature arrives without it.
+ */
+export function setCupWarmerSetpointWhileOff(temperature) {
+    return putCupWarmer({ temperature, enabled: false });
+}
+
+async function putCupWarmer(body) {
     const response = await fetch(`${API_BASE_URL}/machine/cupWarmer`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ temperature }),
+        body: JSON.stringify(body),
     });
     if (!response.ok) throw new Error(`Failed to set cup warmer (status ${response.status})`);
-    return true;
 }
 
 /**
@@ -2236,13 +2324,18 @@ export async function setCupWarmer(temperature) {
  * the setting took.
  */
 export async function setCupWarmerPrewarm(enabled, leadMinutes) {
-    const response = await fetch(`${API_BASE_URL}/machine/cupWarmer`, {
+    const response = await fetch(`${API_BASE_URL}/machine/cupWarmer/preheat`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prewarmEnabled: enabled, prewarmLeadMinutes: leadMinutes }),
+        body: JSON.stringify({ enabled, leadMinutes }),
     });
     if (!response.ok) throw new Error(`Failed to set cup warmer pre-warm (status ${response.status})`);
-    return response.json();
+    const echo = await readCupWarmerPrewarm();
+    return {
+        prewarmEnabled: echo.prewarmEnabled ?? null,
+        prewarmLeadMinutes: echo.prewarmLeadMinutes ?? null,
+        prewarmActive: echo.prewarmActive ?? null,
+    };
 }
 
 // ── Bengle: LED strip ───────────────────────────────────────────────────────
@@ -2356,7 +2449,7 @@ export async function getDe1Settings() {
             const response = await fetch(`${API_BASE_URL}/machine/settings`);
             if (!response.ok) {
                 const errorText = await response.text();
-                const error = new Error(`Failed to get DE1 settings: ${response.statusText}`);
+                const error = new Error(`Failed to get machine settings: ${response.statusText}`);
                 error.status = response.status;
                 error.statusText = response.statusText;
                 error.responseBody = errorText;
@@ -2398,6 +2491,7 @@ export async function setDe1Settings(settings) {
             throw new Error(`Failed to set DE1 settings. Status: ${response.status}, Body: ${errorBody}`);
         }
         de1SettingsCache.generation += 1;
+        if (de1SettingsCache.data) de1SettingsCache.data = { ...de1SettingsCache.data, ...settings };
         de1SettingsCache.timestamp = null; // expire, but keep data for the mid-flash and error fallbacks
         logger.info('DE1 settings updated successfully:', settings);
     } catch (error) {
@@ -2441,7 +2535,7 @@ export async function getDe1AdvancedSettings() {
             clearTimeout(timeoutId);
             if (!response.ok) {
                 const errorText = await response.text();
-                const error = new Error(`Failed to get DE1 advanced settings: ${response.statusText}`);
+                const error = new Error(`Failed to get machine advanced settings: ${response.statusText}`);
                 error.status = response.status;
                 error.statusText = response.statusText;
                 error.responseBody = errorText;
@@ -2488,6 +2582,7 @@ export async function setDe1AdvancedSettings(settings) {
             throw new Error(`Failed to set DE1 advanced settings. Status: ${response.status}, Body: ${errorBody}`);
         }
         de1AdvancedSettingsCache.generation += 1;
+        if (de1AdvancedSettingsCache.data) de1AdvancedSettingsCache.data = { ...de1AdvancedSettingsCache.data, ...settings };
         de1AdvancedSettingsCache.timestamp = null; // expire, but keep data for the mid-flash and error fallbacks
         logger.info('DE1 advanced settings updated successfully:', settings);
     } catch (error) {
@@ -2532,6 +2627,7 @@ export async function setReaSettings(settings) {
         }
         reatsettingscache.generation += 1;
         reatsettingscache.timestamp = null;
+        globalThis.dispatchEvent?.(new Event('streamline:reasettingschange'));
         logger.info('REA settings updated successfully:', settings);
     } catch (error) {
         logger.error('Error setting REA settings:', error);
@@ -2922,7 +3018,7 @@ export async function getPluginSettings(pluginId, { strict = false } = {}) {
             throw new Error(`Failed to get plugin settings for ${pluginId}: ${response.statusText}`);
         }
         const settings = await response.json();
-        logger.info(`Plugin settings for ${pluginId} retrieved successfully.`, settings);
+        logger.info(`Plugin settings for ${pluginId} retrieved successfully.`);
         return settings;
     } catch (error) {
         logger.error(`Error getting plugin settings for ${pluginId}:`, error);
@@ -2945,7 +3041,7 @@ export async function setPluginSettings(pluginId, settings) {
             const errorBody = await response.text();
             throw new Error(`Failed to set plugin settings for ${pluginId}. Status: ${response.status}, Body: ${errorBody}`);
         }
-        logger.info(`Plugin settings for ${pluginId} updated successfully:`, settings);
+        logger.info(`Plugin settings for ${pluginId} updated successfully.`);
         document.dispatchEvent(new CustomEvent('streamline:plugins-changed', { detail: { pluginId } }));
         return true;
     } catch (error) {
@@ -2953,15 +3049,33 @@ export async function setPluginSettings(pluginId, settings) {
     }
 }
 
+let pluginManagementProbe = null;
+
+export function probePluginManagement() {
+    pluginManagementProbe ??= getPlugins()
+        .then(plugins => {
+            const target = pluginManagementProbeTarget(plugins);
+            if (!target) return null;
+            return fetch(`${API_BASE_URL}/plugins/${encodeURIComponent(target)}/settings`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ [PLUGIN_MANAGEMENT_PROBE_KEY]: null }),
+            }).then(response => response.status);
+        })
+        .catch(() => null)
+        .finally(() => { pluginManagementProbe = null; });
+    return pluginManagementProbe;
+}
+
 function pluginEndpointError(pluginId, endpoint, status, errorBody) {
     let details = null;
     try { details = JSON.parse(errorBody); } catch {}
-    const message = typeof details?.message === 'string' && details.message
-        ? details.message
-        : `Failed to call plugin endpoint ${pluginId}/${endpoint}. Status: ${status}${errorBody ? `, Body: ${errorBody}` : ''}`;
-    const error = new Error(message);
+    const pluginMessage = details?.message?.trim() || details?.error?.trim() || null;
+    const error = new Error(pluginMessage
+        || `Failed to call plugin endpoint ${pluginId}/${endpoint}. Status: ${status}${errorBody ? `, Body: ${errorBody}` : ''}`);
     error.status = status;
     error.endpoint = endpoint;
+    error.pluginMessage = pluginMessage;
     if (typeof details?.code === 'string') error.code = details.code;
     return error;
 }
@@ -3387,16 +3501,6 @@ export async function getDefaultSkin() {
     return response.json();
 }
 
-export async function setDefaultSkin(skinId) {
-    const response = await fetch(`${API_BASE_URL}/webui/skins/default`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ skinId })
-    });
-    if (!response.ok) throw new Error(`Failed to set default skin: ${response.status} ${response.statusText}`);
-    return response.json();
-}
-
 export async function enablePlugin(pluginId) {
     const response = await fetch(`${API_BASE_URL}/plugins/${encodeURIComponent(pluginId)}/enable`, { method: 'POST' });
     if (!response.ok) throw new Error(`Failed to enable plugin ${pluginId}: ${response.status} ${response.statusText}`);
@@ -3464,26 +3568,6 @@ export async function approvePluginUpdate(pluginId) {
     return body;
 }
 
-export async function stopWebuiServer() {
-    const response = await fetch(`${API_BASE_URL}/webui/server/stop`, { method: 'POST' });
-    if (!response.ok) throw new Error(`Failed to stop WebUI server: ${response.status} ${response.statusText}`);
-    return response.json();
-}
-
-export async function startWebuiServer() {
-    const response = await fetch(`${API_BASE_URL}/webui/server/start`, { method: 'POST' });
-    if (!response.ok) throw new Error(`Failed to start WebUI server: ${response.status} ${response.statusText}`);
-    return response.json();
-}
-
-// { serving, path, port, ip }. The port changes on every restart: Decaid binds a
-// fresh one each time it serves a skin folder (webui_service.dart _serveFresh).
-export async function getWebuiServerStatus() {
-    const response = await fetch(`${API_BASE_URL}/webui/server/status`);
-    if (!response.ok) throw new Error(`Failed to read WebUI server status: ${response.status} ${response.statusText}`);
-    return response.json();
-}
-
 // Decaid attempts every skin and answers any failure -- including a partial one,
 // where some skins did update -- with HTTP 500 and a JSON `{ error }` that says
 // why in plain language (rest_v1.yml documents this). When GitHub's quota is
@@ -3497,9 +3581,27 @@ export async function updateSkins() {
         const reason = typeof body?.error === 'string' && body.error.trim()
             ? body.error.trim()
             : `${response.status} ${response.statusText}`;
-        throw new Error(reason);
+        const error = new Error(reason);
+        // The caller phrases 401 and 429 itself: Decaid's own words for those
+        // two are "Missing or malformed bearer token" and a bare retry count,
+        // neither of which tells the user what to do. See updateSkin().
+        error.status = response.status;
+        throw error;
     }
     return body;
+}
+
+export async function getLogFiles() {
+    const read = async path => {
+        const res = await fetch(`${API_BASE_URL}/${path}`);
+        if (res.status === 404) return '';
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.text();
+    };
+    return Promise.all([
+        read('logs?kb=4096&order=asc'),
+        read('webview/logs?order=asc'),
+    ]);
 }
 
 // Decaid answers a refused or failed submission with a JSON body that says why
@@ -3524,33 +3626,14 @@ export async function submitFeedback(payload) {
     return body || {};
 }
 
-// Turn an answered question into a shareable Derek page. Derek's own server
-// sends no CORS headers (OPTIONS -> 405), so the skin cannot POST to it from
-// the browser; this needs the same server-side relay treatment as the stream.
-// Decaid builds older than that route answer 404, which the caller treats as
-// "no share available" and falls back to the clipboard.
-export async function shareDerekAnswer(answerId, uiLanguage = 'en') {
-    const res = await fetch(`${API_BASE_URL}/derek/shared-conversations`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ answer_id: answerId, ui_language: uiLanguage }),
-    });
-    const body = await res.json().catch(() => null);
-    if (!res.ok) {
-        const error = new Error(body?.error || body?.detail || `HTTP ${res.status}`);
-        error.status = res.status;
-        throw error;
-    }
-    return body?.share_path || '';
-}
-
 // Stream a Derek answer through Decaid's relay. Calls onEvent({event, data})
 // per SSE frame; resolves when the stream ends. Abort via `signal`.
-export async function streamDerekAnswer(query, onEvent, signal) {
+export async function streamDerekAnswer(request, onEvent, signal) {
+    const body = typeof request === 'string' ? { query: request } : request;
     const res = await fetch(`${API_BASE_URL}/derek/answers/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query, include_documents: true, include_videos: true }),
+        body: JSON.stringify({ ...body, include_documents: true, include_videos: true }),
         signal,
     });
     if (!res.ok) throw new Error(`Derek HTTP ${res.status}`);

@@ -136,6 +136,9 @@ function parseOpen(action) {
         // `closeOnShot`: the page opts in to being closed when an espresso starts, so it never
         // covers the shot. Only an overlay is covering anything.
         ...(presentation === 'overlay' && action.closeOnShot === true && { closeOnShot: true }),
+        // `closeButton: false`: the page draws its own way out, or a tap outside is enough,
+        // so the skin does not draw its × over the page. Only an overlay has that button.
+        ...(presentation === 'overlay' && action.closeButton === false && { closeButton: false }),
     };
 }
 
@@ -192,6 +195,25 @@ export function scaleDoseFor({ weight, readAt, now, state, espressoEndedAt }) {
     if (!Number.isFinite(readAt) || !Number.isFinite(now) || now - readAt > SCALE_DOSE.maxAgeMs) return null;
     if (Number.isFinite(espressoEndedAt) && now - espressoEndedAt < SCALE_DOSE.afterShotMs) return null;
     return scaleDoseWeight(weight);
+}
+
+/** A device surface's href, resolved against the Decaid API origin: only a plugin page on that origin, else null. */
+export function deviceSurfaceUrl(href, apiOrigin) {
+    if (typeof href !== 'string' || !href) return null;
+    try {
+        const url = new URL(href, apiOrigin);
+        return url.origin === apiOrigin && !url.username && !url.password && url.pathname.startsWith('/api/v1/plugins/') ? url.href : null;
+    } catch {
+        return null;
+    }
+}
+
+/** A device page as the overlay frames it: `embed=1` and the skin's theme, like a plugin's `ui` page. */
+export function embeddedPageUrl(href, theme) {
+    const url = new URL(href);
+    url.searchParams.set('embed', '1');
+    url.searchParams.set('theme', theme === 'light' ? 'light' : 'dark');
+    return url.href;
 }
 
 // The size an overlay asked for with `streamline:size`, held to what the overlay may
@@ -260,11 +282,11 @@ export function formatStepSize(size, field) {
 const CALL_VALUE_MAX = 99999;
 
 // `input` asks the user for the number with the skin's own full-screen numpad:
-// { title (24), unit (6), min, max, decimals (0-2), value (the starting number) }.
+// { title (24), unit (6), min, max, decimals (0-3), value (the starting number) }.
 // Used by a call's `input` and by an overlay's `streamline:numpad` request, so both
 // are limited alike. Anything off drops it (null): a numpad with no usable range
 // would let a plugin put arbitrary numbers in front of the user.
-export const NUMPAD_LIMITS = { title: 24, unit: 6, bound: CALL_VALUE_MAX, decimals: 2 };
+export const NUMPAD_LIMITS = { title: 24, unit: 6, bound: CALL_VALUE_MAX, decimals: 3 };
 
 // The number the numpad may return: rounded to `decimals`, then held inside
 // [min, max] on that same grid (a max of 1.25 with one decimal allows 1.2, not 1.3).
@@ -330,6 +352,7 @@ function parseAction(raw, kind) {
     if (raw.type === 'open') return parseOpen(raw);
     if (raw.type === 'call' && kind === 'menu-item') return parseMenuCall(raw);
     if (raw.type === 'call' && kind === 'ratio-action') return parseCall(raw, { withValue: true });
+    if (raw.type === 'call' && kind === 'shot-strip') return parseCall(raw, { withValue: true });
     if (raw.type === 'set' && (kind === 'tile-hint' || kind === 'tile-line')) return parseSet(raw);
     if (raw.type === 'step' && (kind === 'tile-hint' || kind === 'tile-line')) return parseStep(raw);
     if (raw.type === 'stepsize' && (kind === 'tile-hint' || kind === 'tile-line')) return parseStepSize(raw);
@@ -417,7 +440,9 @@ function parseMode(raw, id, action) {
 // A live shot strip: a few readings drawn in the info row during an espresso (or
 // always). The skin reads the numbers; the plugin picks which cells, their colour
 // tokens and how a dot or bar judges a reading against its goal. No plugin code runs.
-export const STRIP_BUILTIN = ['weight', 'pressure', 'flow', 'weightFlow', 'puckTemp', 'waterTemp', 'step'];
+// steamTemp, tank and clock have no reading here: the strip copies the stock row's own text
+// for them (plugin-shot-strip.js MIRROR), so they read exactly as the row they replace.
+export const STRIP_BUILTIN = ['weight', 'pressure', 'flow', 'weightFlow', 'puckTemp', 'waterTemp', 'step', 'steamTemp', 'tank', 'clock'];
 const STRIP_WITH_GOAL = ['weight', 'pressure', 'flow', 'puckTemp', 'waterTemp'];
 export const STRIP_COLORS = ['pressure', 'flow', 'temp', 'weight', 'ongoing', 'accent', 'text', 'muted', 'red', 'amber'];
 export const STRIP_SHOW = ['shot', 'always'];
@@ -482,7 +507,11 @@ function parseStripCell(raw) {
     if (!cell) return null;
     const col = gridInt(raw.col);
     const span = gridInt(raw.span);
-    return { ...cell, ...(col && { col }), ...(span && { span }) };
+    // A cell may be tapped to open a plugin page or call its endpoint. An invalid
+    // action drops the action only: the reading still shows, inert.
+    const action = parseAction(raw.action, 'shot-strip');
+    return { ...cell, ...(col && { col }), ...(span && { span }), ...(raw.end === true && { end: true }),
+        ...(action && { action }) };
 }
 
 function parseStripCellBody(raw) {
@@ -498,7 +527,8 @@ function parseStripCellBody(raw) {
     return { cell: raw.cell, ...(label && { label }), ...(color && { color }),
         ...(dot && { dot }), ...(goal && raw.bar === true && { bar: true,
             ...(toNumber(raw.barMax) > 0 && toNumber(raw.barMax) <= BAR_MAX_LIMIT && { barMax: toNumber(raw.barMax) }) }),
-        ...(goal && SURFACE_SIZES.includes(raw.goalSize) && { goalSize: raw.goalSize }) };
+        ...(goal && SURFACE_SIZES.includes(raw.goalSize) && { goalSize: raw.goalSize }),
+        ...(goal && raw.goal === false && { noGoal: true }) };
 }
 
 // -> a number and its goal for one built-in cell, or nulls when the frame has none.
@@ -544,9 +574,11 @@ function parseStrip(raw, id) {
         const cell = cells.length < STRIP_MAX_CELLS ? parseStripCell(item) : null;
         if (cell) cells.push(cell);
     }
-    const laid = stripLayout(cells);
+    // `row`: the stock telemetry row's own flow (in order, natural widths); no grid columns.
+    const layout = raw.layout === 'row' ? 'row' : 'grid';
+    const laid = layout === 'row' ? cells.map(({ col, span, ...c }) => c) : stripLayout(cells);
     if (!laid.length) return null;
-    return { id, kind: 'shot-strip', show: STRIP_SHOW.includes(raw.show) ? raw.show : 'shot', cells: laid };
+    return { id, kind: 'shot-strip', show: STRIP_SHOW.includes(raw.show) ? raw.show : 'shot', layout, cells: laid };
 }
 
 function parseSurface(raw) {
@@ -569,6 +601,14 @@ function parseSurface(raw) {
         if (!label || action?.type !== 'open') return null;
         const image = raw.image == null ? null : httpsUrl(raw.image);
         return { id, kind, label, ...(image && { image }), action };
+    }
+
+    // Fills the screensaver with a plugin page. Taps go through it to the saver, so it can
+    // never stand between the user and waking the machine.
+    if (kind === 'screensaver-panel') {
+        if (action?.type !== 'open') return null;
+        const label = cleanText(raw.label, CAPS.label);
+        return { id, kind, ...(label && { label }), action: { type: 'open', view: action.view } };
     }
 
     // The ratio label under Drink ("(1:2.7)") becomes tappable. It runs this action
@@ -623,6 +663,12 @@ function parseSurface(raw) {
     }
 
     return null; // unknown kind: a newer plugin on an older skin just shows less
+}
+
+// -> the `{ plugin, surface }` whose screensaver-panel is drawn, or null. One in total:
+// the first plugin in Decaid's list wins, like the screensaver button.
+export function pickScreensaverPanel(entries) {
+    return (entries || []).find(e => e?.surface?.kind === 'screensaver-panel') || null;
 }
 
 // -> { surfaces: [...] }. Never throws; a wrong version or shape gives no surfaces.
@@ -742,6 +788,59 @@ export function parseSkinAnswer(raw) {
 }
 
 // Loaded plugins that declare an http endpoint named `skin`; the only ones asked.
+const SLOT_KINDS = { label: 'tile-line', value: 'tile-hint' };
+export const placementKey = (pluginId, surfaceId) => `plugin-surface-place:${pluginId}:${surfaceId}`;
+export const isPlaceable = surface => surface?.kind === 'tile-hint' || surface?.kind === 'tile-line';
+const PLACE_TILES = ['grind', 'dose', 'drink', 'temperature'];
+export const canChangeTile = surface => !surface.keepRatio && (!surface.action || ['open', 'call'].includes(surface.action.type));
+
+export function placementOptions(surface) {
+    const tiles = canChangeTile(surface) ? PLACE_TILES : [surface.tile];
+    return [...tiles.flatMap(tile => [`${tile}:label`, `${tile}:value`]), 'hidden'];
+}
+
+export function normalizePlacement(surface, stored) {
+    if (!stored) return '';
+    const value = SLOT_KINDS[stored] ? `${surface.tile}:${stored}` : stored;
+    return placementOptions(surface).includes(value) ? value : '';
+}
+
+export function resolvePlacement(surface, stored) {
+    const placement = normalizePlacement(surface, stored);
+    if (!placement) return surface;
+    if (placement === 'hidden') return null;
+    const [tile, slot] = placement.split(':');
+    if (tile === surface.tile && SLOT_KINDS[slot] === surface.kind) return surface;
+    return { ...surface, tile, kind: SLOT_KINDS[slot] };
+}
+
+export function applyPlacements(entries, placementOf) {
+    const placed = [];
+    const rest = [];
+    for (const entry of entries) {
+        const stored = placementOf(entry.plugin.id, entry.surface.id);
+        if (!isPlaceable(entry.surface)) { if (stored !== 'hidden') rest.push(entry); continue; }
+        const surface = resolvePlacement(entry.surface, stored);
+        if (!surface) continue;
+        (normalizePlacement(entry.surface, stored) ? placed : rest).push(surface === entry.surface ? entry : { ...entry, surface });
+    }
+    return [...placed, ...rest];
+}
+
+export const modeTiles = entries => new Set(entries.filter(e => e.surface.kind === 'tile-mode').map(e => e.surface.tile));
+
+export function slotOwners(entries, placementOf) {
+    const owners = {};
+    const applied = applyPlacements(entries, placementOf);
+    const withMode = modeTiles(applied);
+    for (const { plugin, surface } of applied) {
+        if (!isPlaceable(surface) || (surface.kind === 'tile-line' && withMode.has(surface.tile))) continue;
+        const slot = `${surface.tile}:${surface.kind === 'tile-line' ? 'label' : 'value'}`;
+        owners[slot] ??= placementKey(plugin.id, surface.id);
+    }
+    return owners;
+}
+
 export function skinPlugins(plugins) {
     if (!Array.isArray(plugins)) return [];
     return plugins.filter(p => p?.loaded && typeof p.id === 'string'

@@ -26,6 +26,8 @@ export const KEYBOARD_GAP = 28;
 // into it, before it counts as the window really being smaller.
 export const SHRINK_ADOPT_MS = 1500;
 
+const VIEWPORT_ROUNDING_PX = 2;
+
 // The canvas must never be re-scaled to fit a soft keyboard: the whole UI
 // shrinking -- text, buttons, chart -- is far worse than a field being covered,
 // and a covered field can be dealt with by moving the canvas instead.
@@ -58,11 +60,11 @@ export function trackBaseline(state, { rawHeight, rawWidth, visibleHeight, editi
         && rawWidth !== state.baselineWidth;
     const adopt = () => ({
         baselineHeight: rawHeight, baselineWidth: rawWidth,
-        shrunkSince: 0, keyboardLike: false, shrunk: shortest < rawHeight,
+        shrunkSince: 0, keyboardLike: false, shrunk: shortest < rawHeight - VIEWPORT_ROUNDING_PX,
     });
 
     if (force || widthChanged) return adopt();
-    if (shortest >= baseline) {
+    if (shortest >= baseline - VIEWPORT_ROUNDING_PX) {
         return {
             baselineHeight: Math.max(rawHeight, baseline), baselineWidth: rawWidth,
             shrunkSince: 0, keyboardLike: false, shrunk: false,
@@ -76,6 +78,14 @@ export function trackBaseline(state, { rawHeight, rawWidth, visibleHeight, editi
         baselineHeight: baseline, baselineWidth: state?.baselineWidth ?? rawWidth,
         shrunkSince, keyboardLike, shrunk: true,
     };
+}
+
+// Whether focus on `el` means the soft keyboard may be up. An iframe counts: a
+// field inside a plugin overlay leaves the skin's activeElement on the IFRAME,
+// and without this the keyboard's shrink was adopted as the window size after
+// SHRINK_ADOPT_MS, re-scaling the whole skin smaller while the user typed.
+export function isEditing(el) {
+    return !!el && (['INPUT', 'TEXTAREA', 'IFRAME'].includes(el.tagName) || !!el.isContentEditable);
 }
 
 // The total lift the canvas needs so `rect` (the focused field, in screen

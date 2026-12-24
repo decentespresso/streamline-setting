@@ -3,10 +3,11 @@
 // The port's own edits to this file live as patches in sync-upstream.mjs.
 // Cup-warmer pure helpers (Bengle).
 //
-// Machine truth over REST is GET/PUT /machine/cupWarmer with a single
-// `temperature` field — the SETPOINT in °C (0 = off). The field name reads
-// like a measurement but it is a MatSetPoint read-back; there is no separate
-// enable field on the wire, so `temperature > 0` IS the "on" state.
+// Machine truth over REST is GET/PUT /machine/cupWarmer: `temperature` is the
+// SETPOINT in °C (0 = off) — the field name reads like a measurement but it is
+// a MatSetPoint read-back — and `enabled` mirrors the firmware's RAM-only
+// CupWarmerMode. The mat heats only when `enabled && temperature > 0`. On older
+// reaprime builds `enabled` is absent and the setpoint alone is the "on" state.
 //
 // Newer reaprime builds additionally report `currentTemperature` on the GET:
 // the live mat temperature in °C (number), or null when the firmware has no
@@ -16,8 +17,9 @@
 // The UI target floor is 30 °C while the wire accepts 0–80: 0 is reserved for
 // "off", so a stored/typed target always normalizes into 30–80.
 //
-// The GET/PUT also carry the FIRMWARE-owned scheduled pre-warm — see the
-// "Scheduled pre-warm" section below.
+// The scheduled pre-warm is its own endpoint, /machine/cupWarmer/preheat,
+// merged into this state object by api.js — see the "Scheduled pre-warm"
+// section below.
 //
 // This module is deliberately DOM-free so the node:test suite can import it
 // (see test/cup-warmer.test.mjs and test/README.md).
@@ -35,6 +37,19 @@ export function isCupWarmerOn(temperature) {
 }
 
 /**
+ * Is the mat heating right now, from the whole machine snapshot?
+ *
+ * The firmware gate is `CupWarmerMode && MatSetPoint > 0`, so a machine holding
+ * a 60 °C setpoint with manual mode off is OFF — reading the setpoint alone
+ * would paint a lit toggle over a cold plate. `enabled` is absent on older
+ * reaprime builds, where the setpoint IS the only signal.
+ */
+export function cupWarmerIsOn(state) {
+    if (typeof state?.enabled !== 'boolean') return isCupWarmerOn(state?.temperature);
+    return state.enabled && isCupWarmerOn(state?.temperature);
+}
+
+/**
  * Stored target string → valid whole °C. In-range values (30–80) pass through;
  * anything else (unset, NaN, out of range) falls to the 70 °C default — the
  * read path snaps to the default rather than clamping.
@@ -42,6 +57,11 @@ export function isCupWarmerOn(temperature) {
 export function readCupWarmerTarget(stored) {
     const v = parseInt(stored || '70', 10);
     return (v >= 30 && v <= 80) ? v : 70;
+}
+
+export function resolveCupWarmerTarget(state, stored) {
+    const setpoint = Math.round(state?.temperature ?? 0);
+    return (setpoint >= 30 && setpoint <= 80) ? setpoint : readCupWarmerTarget(stored);
 }
 
 /** User-entered target → whole °C clamped into 30–80 (NaN and 0 fall to 70). */
@@ -59,11 +79,12 @@ export function clampCupWarmerTarget(value) {
 // boilers stay cold, only the 24 V mat runs). The skin therefore implements NO
 // pre-warm timing of its own: it writes two settings and reads one status flag.
 //
-// On the wire (GET/PUT /machine/cupWarmer):
+// On the wire (GET/PUT /machine/cupWarmer/preheat, as `enabled`, `leadMinutes`
+// and `active`; api.js renames them into this state object):
 //
-//   prewarmEnabled      bool | null   MatPreheatEnable      (RW, flash-persisted)
-//   prewarmLeadMinutes  int  | null   MatPreheatLeadMin     (RW, flash-persisted, 0–120)
-//   prewarmActive       bool | null   MatPreheatActive      (READ-ONLY)
+//   prewarmEnabled      bool | absent   MatPreheatEnable    (RW, flash-persisted)
+//   prewarmLeadMinutes  int  | absent   MatPreheatLeadMin   (RW, flash-persisted, 0–120)
+//   prewarmActive       bool | absent   MatPreheatActive    (READ-ONLY)
 //
 // `prewarmActive` is the firmware saying "the SCHEDULE is driving the mat right
 // now" — the answer to "why did the cup warmer come on by itself at 06:30?".
@@ -217,6 +238,8 @@ export function formatCurrentMatTemp(currentTemperature) {
 // or null meaning "not loaded / invalidated, refetch before trusting".
 // Deliberately DOM-free so node:test covers it (test/cup-warmer.test.mjs).
 let cupWarmerState = null;
+let confirmedState = null;
+let pendingChanges = [];
 const cupWarmerListeners = new Set();
 
 /** Current snapshot ({ temperature, currentTemperature? }) or null when unloaded/stale. */
@@ -226,7 +249,12 @@ export function getCupWarmerState() {
 
 /** Replace the snapshot and notify subscribers (null = invalidate). */
 export function setCupWarmerState(next) {
-    cupWarmerState = next;
+    confirmedState = next;
+    showCupWarmerState();
+}
+
+function showCupWarmerState() {
+    cupWarmerState = pendingChanges.reduce((state, change) => ({ ...state, ...change }), confirmedState);
     for (const listener of cupWarmerListeners) {
         try { listener(cupWarmerState); } catch (e) { /* one bad subscriber must not starve the rest */ }
     }
@@ -234,12 +262,69 @@ export function setCupWarmerState(next) {
 
 /** Merge fields into the snapshot — e.g. a setpoint PUT keeps the last currentTemperature visible. */
 export function patchCupWarmerState(patch) {
-    setCupWarmerState({ ...(cupWarmerState || {}), ...patch });
+    setCupWarmerState({ ...confirmedState, ...patch });
 }
+
+let changeGeneration = 0;
+let readInFlight = null;
+let writeQueue = Promise.resolve();
 
 /** Drop the snapshot on machine (re)connect so every reader refetches. */
 export function invalidateCupWarmerState() {
+    changeGeneration += 1;
+    readInFlight = null;
+    writeQueue = Promise.resolve();
+    pendingChanges = [];
     setCupWarmerState(null);
+}
+
+/**
+ * Read the machine into the store, one read at a time. A read spans several
+ * slow register reads, so one that began before the latest write or reconnect
+ * describes an older machine and is dropped.
+ */
+export function refreshCupWarmerState(read) {
+    if (readInFlight) return readInFlight;
+    const current = (async () => {
+        const generation = changeGeneration;
+        await writeQueue;
+        if (generation !== changeGeneration) return;
+        const data = await read();
+        if (generation === changeGeneration) setCupWarmerState(data || { temperature: 0 });
+    })().finally(() => {
+        if (readInFlight === current) readInFlight = null;
+    });
+    readInFlight = current;
+    return current;
+}
+
+/**
+ * Show `change` at once, then send it after any earlier write. `send` may
+ * resolve to fields the machine echoed back. A failure takes only its own
+ * change off the snapshot; a reconnect drops every change still waiting.
+ */
+export function writeCupWarmerState(change, send) {
+    changeGeneration += 1;
+    pendingChanges = [...pendingChanges, change];
+    showCupWarmerState();
+    const settle = (confirmed) => {
+        if (!pendingChanges.includes(change)) return;
+        pendingChanges = pendingChanges.filter((pending) => pending !== change);
+        if (confirmed) confirmedState = { ...confirmedState, ...confirmed };
+        showCupWarmerState();
+    };
+    const result = writeQueue.then(send).then(
+        (echo) => {
+            settle({ ...change, ...echo });
+            return echo;
+        },
+        (error) => {
+            settle(null);
+            throw error;
+        },
+    );
+    writeQueue = result.catch(() => {});
+    return result;
 }
 
 /** Subscribe to snapshot changes; returns an unsubscribe function. */

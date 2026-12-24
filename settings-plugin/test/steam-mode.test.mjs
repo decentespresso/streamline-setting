@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
     STEAM_FLOW_PRESETS_BY_MODEL,
     MILK_STOP_PRESETS,
@@ -13,6 +14,7 @@ import {
     steamOffPatch,
     steamOnPatch,
     steamDurationIntent,
+    shotSettingsWithSteamOff,
     steamDurationResyncable,
     steamDurationWrite,
     DEFAULT_STEAM_DURATION_S,
@@ -231,6 +233,47 @@ test('steamDurationResyncable: the off state is not drift, an absent field is', 
     assert.equal(steamDurationResyncable(0.5), false);
     assert.equal(steamDurationResyncable(undefined), true, 'an absent field is filled from the remembered value');
     assert.equal(steamDurationResyncable(null), true);
+});
+
+test('shotSettingsWithSteamOff: a Bengle reporting 1 s with the heater off is off', () => {
+    const off = shotSettingsWithSteamOff({ targetSteamTemp: 0, targetSteamDuration: 1, targetHotWaterTemp: 60 });
+    assert.deepEqual(off, { targetSteamTemp: 0, targetSteamDuration: 0, targetHotWaterTemp: 60 });
+    assert.equal(steamDurationResyncable(off.targetSteamDuration), false, 'so it is never remembered as the steam time');
+
+    const on = { targetSteamTemp: 150, targetSteamDuration: 1 };
+    assert.equal(shotSettingsWithSteamOff(on), on, 'a real 1 s survives while the heater is on');
+    const partial = { targetSteamDuration: 30 };
+    assert.equal(shotSettingsWithSteamOff(partial), partial, 'no temperature in the frame says nothing about the heater');
+});
+
+function ecoRestore({ workflowTemps }) {
+    const source = readFileSync(new URL('../src/app/modules/eco-steam.js', import.meta.url), 'utf8');
+    const body = source.slice(source.indexOf('async function configuredSteamTemp'));
+    const sent = [];
+    let reads = 0;
+    const restore = new Function('getWorkflow', 'setMachineSteamTemp', 'isSteamOff', `${body}\nreturn restoreConfiguredTemp;`)(
+        async () => ({ steamSettings: { targetTemperature: workflowTemps[Math.min(reads++, workflowTemps.length - 1)] } }),
+        async temp => { sent.push(temp); },
+        isSteamOff);
+    return { restore, sent };
+}
+
+test('eco steam restores the configured temperature once', async () => {
+    const { restore, sent } = ecoRestore({ workflowTemps: [150] });
+    await restore();
+    assert.deepEqual(sent, [150]);
+});
+
+test('eco steam follows a switch-off that lands during its restore', async () => {
+    const { restore, sent } = ecoRestore({ workflowTemps: [150, 0] });
+    await restore();
+    assert.deepEqual(sent, [150, 0]);
+});
+
+test('eco steam unparks to off when steam was switched off meanwhile', async () => {
+    const { restore, sent } = ecoRestore({ workflowTemps: [0] });
+    await restore();
+    assert.deepEqual(sent, [0]);
 });
 
 test('steamOnPatch: flow is left alone unless the machine has none to use', () => {
@@ -662,4 +705,20 @@ test('steamOnPatch: the re-arm can never land back on off', () => {
         assert.ok(patch.targetTemperature >= 135, JSON.stringify(source));
         assert.ok(patch.duration >= 1, JSON.stringify(source));
     }
+});
+
+// REMOVED IN THE PORT: the steam time preset tests pin source text in the skin's ui.js,
+// which is not vendored (PORT_PLAN.md §4-C).
+
+test('milk mode keeps the steam duration at 120 s or more and gives the time back on leaving', async () => {
+    const { milkModeSteamDuration, milkModeDurationPatch } = await import('../src/app/modules/steam-mode.js');
+    assert.equal(milkModeSteamDuration(6, true), 120);
+    assert.equal(milkModeSteamDuration(180, true), 180);
+    assert.equal(milkModeSteamDuration(6, false), 6);
+    assert.equal(milkModeSteamDuration(0, true), 0);
+    assert.deepEqual(milkModeDurationPatch({ stopAtTemperature: 65 }, { duration: 6, stopAtTemperature: 0 }), { stopAtTemperature: 65, duration: 120 });
+    assert.deepEqual(milkModeDurationPatch({ duration: 6 }, { duration: 120, stopAtTemperature: 65 }), { duration: 120 });
+    assert.deepEqual(milkModeDurationPatch({ stopAtTemperature: 0 }, { duration: 120, stopAtTemperature: 65 }, 6), { stopAtTemperature: 0, duration: 6 });
+    assert.deepEqual(milkModeDurationPatch({ stopAtTemperature: 0 }, { duration: 0, stopAtTemperature: 65 }, 6), { stopAtTemperature: 0 });
+    assert.deepEqual(milkModeDurationPatch({ duration: 6 }, { duration: 30, stopAtTemperature: 0 }), { duration: 6 });
 });

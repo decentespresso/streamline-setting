@@ -73,11 +73,25 @@ export const FILES = [
       // Added to the skin after v0.2.12.
       "resync-policy", "workflow-fields", "dye-selection", "saver-brightness", "text-fit",
       "keyboard-fit", "profile-send-gate", "perf-probe", "brightness-notice", "wake-profile",
-      "screensaver-clock", "skin-version", "plugin-surfaces", "grinder-sync"].map((m) => ({
+      "screensaver-clock", "skin-version", "plugin-surfaces", "grinder-sync",
+      // Added to the skin after v0.2.28 (active-profile and dye2-enabled are older, but
+      // only profiles-lite.js and plugin-surfaces-lite.js here need them).
+      "water-tank", "log-export", "grinder-step", "active-profile",
+      "dye2-enabled"].map((m) => ({
     from: `modules/${m}.js`,
     to: `src/app/modules/${m}.js`,
     optional: true,
   })),
+
+  // The skin scales #scaled-content and leaves <body> alone; shell.ts scales <body>, so
+  // the panel has to be placed against body's real scale or it lands off its trigger.
+  {
+    from: "modules/custom-select.js",
+    to: "src/app/modules/custom-select.js",
+    optional: true,
+    patches: [["const scale = host === document.body ? 1 : (hostRect.width / host.offsetWidth) || 1;",
+               "const scale = (hostRect.width / host.offsetWidth) || 1;"]],
+  },
 
   // The plugin has no static-asset route for binaries, so the click is inlined.
   {
@@ -138,6 +152,8 @@ export const WS_PROTOCOL = window.location.protocol === 'https:' ? 'wss:' : 'ws:
 export { API_BASE_URL };`],
       // All 9 socket URLs share this prefix, so one replacement covers them.
       { all: [`\`\${WS_PROTOCOL}//\${reaHostname}:\${REA_PORT}/ws/v1`, "`${WS_BASE_URL}"] },
+      { optional: true, why: "api.js does not import plugin-view in this revision",
+        patch: [`'../settings/plugin-view.js'`, `'../plugin-view.js'`] },
     ],
   },
   {
@@ -216,6 +232,13 @@ export { API_BASE_URL };`],
         why: "settings.js does not import profileManager in this revision",
         patch: [`from './modules/profileManager.js'`, `from './modules/profiles-lite.js'`],
       },
+      // Save navigates this document away as soon as the flush resolves, which would kill
+      // the profile write mid-flight. The skin's page stays loaded, so it need not wait.
+      {
+        optional: true,
+        why: "settings.js does not save to the active profile in this revision",
+        patch: [`.length) saveContextToActiveProfile(`, `.length) await saveContextToActiveProfile(`],
+      },
       // PORT_PLAN §4-D. scaling.js is imported upstream but never called — the
       // fit script in shell.ts supersedes it either way.
       [`import { initScaling } from './modules/scaling.js';\n`, ``],
@@ -232,7 +255,8 @@ export { API_BASE_URL };`],
   // ── settings chrome ───────────────────────────────────────────────────────
   { from: "settings/settings-tree.js", to: "src/app/settings-tree.js" },
   // Added after v0.1.110, imported by a newer settings.js; see the optional modules above.
-  ...["plugin-view", "settings-restore", "scale-device-details", "feedback-report"].map((m) => ({
+  ...["plugin-view", "settings-restore", "scale-device-details", "feedback-report",
+      "celsius-label", "nav-hover", "settings-input"].map((m) => ({
     from: `settings/${m}.js`,
     to: `src/app/${m}.js`,
     optional: true,
@@ -277,12 +301,36 @@ export { API_BASE_URL };`],
   {
     from: "settings/categories/quick-adjustments.js",
     to: "src/app/categories/quick-adjustments.js",
+    optional: true, // removed from the skin in v0.2.48
     patches: CATEGORY_IMPORTS,
   },
   {
     from: "settings/categories/maintenance.js",
     to: "src/app/categories/maintenance.js",
     patches: CATEGORY_IMPORTS,
+  },
+  // Split out of maintenance.js after v0.2.28.
+  {
+    from: "settings/categories/descaling.js",
+    to: "src/app/categories/descaling.js",
+    optional: true,
+    patches: CATEGORY_IMPORTS,
+  },
+  {
+    from: "settings/categories/procedure-ui.js",
+    to: "src/app/categories/procedure-ui.js",
+    optional: true,
+    patches: [{ all: ["from '../../modules/", "from '../modules/"] }],
+  },
+  {
+    from: "settings/categories/skin.js",
+    to: "src/app/categories/skin.js",
+    optional: true,
+    patches: [
+      // plugin-surfaces-ui.js draws the skin's main page; only its reader is needed.
+      ["from '../../modules/plugin-surfaces-ui.js'", "from '../modules/plugin-surfaces-lite.js'"],
+      { all: ["from '../../modules/", "from '../modules/"] },
+    ],
   },
 
   // ── the skin's palette ────────────────────────────────────────────────────
@@ -358,7 +406,7 @@ function banner(from) {
  * rule inside them qualifies. Comments are dropped.
  */
 const SETTINGS_SELECTORS =
-  /^(\.(led-|brightness-slider|settings-nav-btn|settings-subnav-btn)|\.toggle($|[\s:.[>+~]))/;
+  /^(\.(led-|brightness-slider|settings-nav-btn|settings-subnav-btn|settings-page-title)|#settings-search-header$|#settings-body($| > #right-panel$)|\.toggle($|[\s:.[>+~]))/;
 const DARK_PREFIX = /^\[data-theme=['"]dark['"]\]\s+/;
 
 function topLevelBlocks(css) {

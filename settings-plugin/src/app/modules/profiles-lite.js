@@ -1,8 +1,9 @@
-// The three profile symbols settings.js needs, without the skin's main page.
+// The four profile symbols settings.js needs, without the skin's main page.
 //
 // settings.js imports `availableProfiles`, `translateProfileTitle` and
-// `loadAvailableProfiles` from profileManager.js — to fill one <select>: the
-// wake profile under Miscellaneous > Presence Detection. profileManager.js is
+// `loadAvailableProfiles` from profileManager.js to fill the wake profile
+// <select>, and `saveContextToActiveProfile` to keep a changed steam flow on the
+// profile that is loaded. profileManager.js is
 // 1,163 lines and imports ui.js, context-menu.js, router.js, active-profile.js
 // and profile-overrides.js, i.e. the skin's entire main-page tree, none of which
 // the settings page has or wants (PORT_PLAN.md §4-C, same call as ui-lite.js and
@@ -12,11 +13,12 @@
 // one-time migration which POSTs legacy profiles out of the `streamline` KV
 // namespace and then DELETES the KV records. It is destructive, it is the skin's
 // to run, and a settings page opening in parallel must not be a second actor
-// racing it. Everything here is read-only.
-import { getProfiles, getValueFromStore } from './api.js';
+// racing it. The only write here is the user's own edit, to the profile overrides.
+import { getProfiles, getValueFromStore, getWorkflow } from './api.js';
+import { resolveProfileKeyByTitle } from './active-profile.js';
 import { openDB, getSetting, setSetting } from './idb.js';
 import { getTranslation } from './i18n.js';
-import { loadProfileOverrides, applyOverridesToRecords } from './profile-overrides.js';
+import { loadProfileOverrides, applyOverridesToRecords, saveProfileOverride } from './profile-overrides.js';
 import { logger } from './logger.js';
 
 // Same keys and namespace profileManager uses, so this reads the cache the skin
@@ -24,6 +26,7 @@ import { logger } from './logger.js';
 const SETTINGS_NAMESPACE = 'streamline-app';
 const PROFILES_CACHE_KEY = 'available-profiles-cache';
 const DRAFTS_KEY = 'profile-drafts';
+const FAVORITES_KEY = 'favorite-profiles';
 
 export let availableProfiles = {};
 
@@ -99,5 +102,40 @@ export async function loadAvailableProfiles() {
         // Presence page down with it.
         availableProfiles = {};
         return { profilesFrom: 'NONE' };
+    }
+}
+
+/**
+ * The id of the loaded profile. The skin tracks it in memory; this document has only
+ * the workflow's profile title. Several records can share a title, so a favourite
+ * slot's record wins, as in profileManager's syncActiveProfileFromTitle().
+ */
+export function pickActiveProfileId(profiles, title, favorites) {
+    const key = resolveProfileKeyByTitle(profiles, title, translateProfileTitle);
+    if (!key) return null;
+    const stored = profiles[key].profile.title;
+    return Object.values(favorites || {}).find(id => id && profiles[id]?.profile?.title === stored) ?? key;
+}
+
+/** Save tile values (e.g. targetSteamFlow) onto the loaded profile. Never throws. */
+export async function saveContextToActiveProfile(fields) {
+    try {
+        if (!Object.keys(availableProfiles).length) await loadAvailableProfiles();
+        const [workflow, favorites] = await Promise.all([
+            getWorkflow(),
+            getValueFromStore(SETTINGS_NAMESPACE, FAVORITES_KEY).catch(() => null),
+        ]);
+        const profileId = pickActiveProfileId(availableProfiles, workflow?.profile?.title, favorites);
+        if (!profileId) {
+            logger.warn('No active profile, setting not kept on a profile:', fields);
+            return;
+        }
+        const merged = await saveProfileOverride(profileId, fields);
+        const record = availableProfiles[profileId];
+        record.metadata = { ...(record.metadata || {}), ...merged };
+        await openDB();
+        await setSetting(PROFILES_CACHE_KEY, availableProfiles);
+    } catch (error) {
+        logger.error('Failed to save setting to the active profile:', error);
     }
 }

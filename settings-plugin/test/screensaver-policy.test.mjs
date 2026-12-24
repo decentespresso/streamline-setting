@@ -16,9 +16,11 @@ import assert from 'node:assert/strict';
 
 import {
     deriveDisplayAction,
+    deriveReturnWake,
     deriveScreensaverAction,
     deriveSleepButtonAction,
     isMachineAsleep,
+    mayTapWakeMachine,
     isWakePending,
     WAKE_CONFIRM_GRACE_MS,
 } from '../src/app/modules/screensaver-policy.js';
@@ -234,9 +236,9 @@ test('a machine that drops off BLE while asleep releases the dim', () => {
 
 test('every state that can follow a dim eventually restores — no dead end', () => {
     // Whatever the machine does next after we dimmed it, there must be a path back
-    // to a lit panel. The only states that legitimately follow 'sleeping' are a wake
-    // ('idle') and a disconnect ('error'); both restore.
-    for (const next of ['idle', 'error']) {
+    // to a lit panel. A waking DE1 reaches 'idle' only once the group is warm
+    // (23 s on issue #201), so the warm-up states have to restore as well.
+    for (const next of ['idle', 'error', 'booting', 'heating', 'preheating', 'busy', 'espresso', 'steam']) {
         assert.equal(deriveDisplayAction('sleeping', next), 'restore', `${next} must undo the dim`);
     }
 });
@@ -253,10 +255,32 @@ test('states that are neither sleep nor a wake nor a drop leave brightness alone
     for (const next of ['espresso', 'steam', 'hotWater', 'heating', 'flush', 'booting']) {
         assert.equal(deriveDisplayAction('idle', next), 'none');
     }
+    // Already awake when the DE1 came back: the dim was released on entering 'error'.
+    assert.equal(deriveDisplayAction('error', 'idle'), 'none');
+    assert.equal(deriveDisplayAction('heating', 'idle'), 'none');
 });
 
 test('the first frame after boot dims if the machine is already asleep', () => {
     // previousMachineState starts undefined; an already-sleeping machine must still dim.
     assert.equal(deriveDisplayAction(undefined, 'sleeping'), 'dim');
     assert.equal(deriveDisplayAction(undefined, 'idle'), 'restore');
+});
+
+// --- plugin screensaver button: a plugin control tap never wakes ----------------
+
+test('a tap on the overlay wakes; a tap on a plugin control or an idle overlay does not', () => {
+    assert.equal(mayTapWakeMachine({ screensaverActive: true, onPluginControl: false }), true);
+    assert.equal(mayTapWakeMachine({ screensaverActive: true, onPluginControl: true }), false);
+    assert.equal(mayTapWakeMachine({ screensaverActive: false }), false);
+    assert.equal(mayTapWakeMachine(), false);
+});
+
+// --- return from a long-press sleep exit ---------------------------------------
+
+test('returning wakes a sleeping, idle or unknown machine and leaves a busy one alone', () => {
+    assert.equal(deriveReturnWake('sleeping'), 'wake');
+    assert.equal(deriveReturnWake('idle'), 'wake');
+    assert.equal(deriveReturnWake(undefined), 'wake');
+    assert.equal(deriveReturnWake(null), 'wake');
+    assert.equal(deriveReturnWake('espresso'), 'skip');
 });

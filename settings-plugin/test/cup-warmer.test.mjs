@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 
 import {
     isCupWarmerOn,
+    cupWarmerIsOn,
     readCupWarmerTarget,
+    resolveCupWarmerTarget,
+    refreshCupWarmerState,
+    writeCupWarmerState,
     clampCupWarmerTarget,
     clampPrewarmMinutes,
     resolvePrewarm,
@@ -34,6 +38,17 @@ test('isCupWarmerOn: temperature > 0 is the only "on" signal', () => {
     assert.equal(isCupWarmerOn(-1), false);
     assert.equal(isCupWarmerOn(null), false);      // GET failed / no data
     assert.equal(isCupWarmerOn(undefined), false); // field absent
+});
+
+test('cupWarmerIsOn: a setpoint without CupWarmerMode is OFF', () => {
+    assert.equal(cupWarmerIsOn({ temperature: 60, enabled: true }), true);
+    assert.equal(cupWarmerIsOn({ temperature: 60, enabled: false }), false); // setpoint kept for pre-warm
+    assert.equal(cupWarmerIsOn({ temperature: 0, enabled: true }), false);   // nothing to heat towards
+    // Older reaprime omits `enabled` — there the setpoint is the only signal.
+    assert.equal(cupWarmerIsOn({ temperature: 60 }), true);
+    assert.equal(cupWarmerIsOn({ temperature: 0 }), false);
+    assert.equal(cupWarmerIsOn(null), false);
+    assert.equal(cupWarmerIsOn(undefined), false);
 });
 
 test('readCupWarmerTarget: in-range stored values pass through', () => {
@@ -282,4 +297,122 @@ test('a throwing subscriber does not starve later subscribers', () => {
     assert.deepEqual(seen, [{ temperature: 55 }]);
     unsubBad();
     unsubGood();
+});
+
+const deferred = () => {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+};
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+test('the target is the machine setpoint when it is usable, else the stored one', () => {
+    assert.equal(resolveCupWarmerTarget({ temperature: 33, enabled: false }, '70'), 33);
+    assert.equal(resolveCupWarmerTarget({ temperature: 0 }, '55'), 55);
+    assert.equal(resolveCupWarmerTarget({ temperature: 20 }, '55'), 55);
+    assert.equal(resolveCupWarmerTarget(null, null), 70);
+});
+
+test('a read that began before a write cannot undo it, even when it lands last', async () => {
+    invalidateCupWarmerState();
+    setCupWarmerState({ temperature: 33, enabled: false });
+    const slowRead = deferred();
+    const reading = refreshCupWarmerState(() => slowRead.promise);
+    await tick();
+    await writeCupWarmerState({ temperature: 33, enabled: true }, async () => {});
+    slowRead.resolve({ temperature: 33, enabled: false });
+    await reading;
+    assert.equal(cupWarmerIsOn(getCupWarmerState()), true);
+    await refreshCupWarmerState(async () => ({ temperature: 34, enabled: true }));
+    assert.equal(getCupWarmerState().temperature, 34);
+});
+
+test('a write queued while a read waits for an earlier write still wins', async () => {
+    invalidateCupWarmerState();
+    const first = deferred();
+    const second = deferred();
+    const writes = [writeCupWarmerState({ temperature: 50, enabled: true }, () => first.promise)];
+    let reads = 0;
+    const reading = refreshCupWarmerState(async () => { reads += 1; return { temperature: 50, enabled: true }; });
+    writes.push(writeCupWarmerState({ enabled: false }, () => second.promise));
+    first.resolve();
+    await reading;
+    assert.equal(reads, 0);
+    second.resolve();
+    await Promise.all(writes);
+    assert.equal(cupWarmerIsOn(getCupWarmerState()), false);
+});
+
+test('overlapping polls share one read, and a reconnect starts a fresh one', async () => {
+    invalidateCupWarmerState();
+    const slowRead = deferred();
+    let reads = 0;
+    const read = () => { reads += 1; return slowRead.promise; };
+    const stale = refreshCupWarmerState(read);
+    refreshCupWarmerState(read);
+    await tick();
+    assert.equal(reads, 1);
+    invalidateCupWarmerState();
+    await refreshCupWarmerState(async () => ({ temperature: 60, enabled: true }));
+    slowRead.resolve({ temperature: 0, enabled: false });
+    await stale;
+    assert.equal(getCupWarmerState().temperature, 60);
+});
+
+test('writes show at once, go out in order, and roll back on failure', async () => {
+    invalidateCupWarmerState();
+    setCupWarmerState({ temperature: 60, enabled: false });
+    const order = [];
+    const first = deferred();
+    const a = writeCupWarmerState({ enabled: true }, () => { order.push('a'); return first.promise; });
+    const b = writeCupWarmerState({ temperature: 65 }, async () => { order.push('b'); });
+    assert.deepEqual(getCupWarmerState(), { temperature: 65, enabled: true });
+    await tick();
+    assert.deepEqual(order, ['a']);
+    first.resolve();
+    await Promise.all([a, b]);
+    assert.deepEqual(order, ['a', 'b']);
+
+    await assert.rejects(writeCupWarmerState({ enabled: false }, async () => { throw new Error('504'); }), /504/);
+    assert.deepEqual(getCupWarmerState(), { temperature: 65, enabled: true });
+    invalidateCupWarmerState();
+    await assert.rejects(writeCupWarmerState({ enabled: true }, async () => { throw new Error('504'); }));
+    assert.equal(getCupWarmerState(), null);
+});
+
+test('a failed write takes back only its own change', async () => {
+    const fail = async () => { throw new Error('504'); };
+    invalidateCupWarmerState();
+    setCupWarmerState({ temperature: 60, enabled: false });
+    await Promise.allSettled([
+        writeCupWarmerState({ enabled: true }, fail),
+        writeCupWarmerState({ temperature: 75, enabled: true }, fail),
+    ]);
+    assert.deepEqual(getCupWarmerState(), { temperature: 60, enabled: false });
+    await Promise.allSettled([
+        writeCupWarmerState({ enabled: true }, fail),
+        writeCupWarmerState({ prewarmEnabled: true }, async () => {}),
+    ]);
+    assert.deepEqual(getCupWarmerState(), { temperature: 60, enabled: false, prewarmEnabled: true });
+});
+
+test('a reconnect frees reads and writes from a request that never returned', async () => {
+    invalidateCupWarmerState();
+    const hung = deferred();
+    const stuck = writeCupWarmerState({ enabled: true }, () => hung.promise);
+    await tick();
+    invalidateCupWarmerState();
+    assert.equal(getCupWarmerState(), null);
+    await refreshCupWarmerState(async () => ({ temperature: 50, enabled: false }));
+    await writeCupWarmerState({ temperature: 55 }, async () => {});
+    hung.resolve();
+    await stuck;
+    assert.deepEqual(getCupWarmerState(), { temperature: 55, enabled: false });
+});
+
+test('an echo from the machine replaces what the write assumed', async () => {
+    invalidateCupWarmerState();
+    await writeCupWarmerState({ prewarmEnabled: true }, async () => ({ prewarmEnabled: null }));
+    assert.equal(resolvePrewarm(getCupWarmerState()).supported, false);
+    invalidateCupWarmerState();
 });

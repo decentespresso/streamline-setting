@@ -56,9 +56,9 @@ for (const id of ['page_title', 'settings-search', 'cancel-settings-btn', 'save-
   assert.match(response.body, new RegExp(`id="${id}"`), `page must contain #${id}`);
 }
 
-// The main-category nav is generated from settings-tree.js; all 11 must be present
+// The main-category nav is generated from settings-tree.js; all 10 must be present
 // with the `<id>-btn` ids the shell resolves.
-for (const id of ['quickadjustments', 'bluetooth', 'calibration', 'machine', 'maintenance',
+for (const id of ['quickadjustments', 'bluetooth', 'calibration', 'maintenance',
                   'skin', 'language', 'extensions', 'miscellaneous', 'updates', 'usermanual']) {
   assert.match(response.body, new RegExp(`id="${id}-btn"`), `nav must contain ${id}`);
 }

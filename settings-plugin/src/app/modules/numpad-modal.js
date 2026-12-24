@@ -2,7 +2,7 @@
 // Canon is the skin. Change it there, then run `npm run sync` here.
 // The port's own edits to this file live as patches in sync-upstream.mjs.
 import { getValueFromStore, setValueInStore, getShots } from './api.js';
-import { flashElement } from './ui-lite.js';
+import { flashElement, hotWaterAmountUnit } from './ui-lite.js';
 import { getTranslation } from './i18n.js';
 import { getTempUnit, boundToDisplay } from './units.js';
 import { shouldUseNumpad } from './numpad-policy.js';
@@ -112,7 +112,7 @@ window.testNumpadModal = function(force = true) {
                                             type === 'steam-duration' ? `${newVal}s` :
                                             type === 'steam-flow' ? newVal :
                                             type === 'flush' ? `${newVal}s` :
-                                            type === 'hot-water-vol' ? `${newVal}ml` :
+                                            type === 'hot-water-vol' ? `${newVal}${hotWaterAmountUnit()}` :
                                             type === 'hot-water-temp' ? `${newVal}°c` :
                                             `${newVal}g`;
                         }
@@ -366,7 +366,7 @@ const fieldConfig = {
     'steam-duration': { title: 'STEAM DURATION', unit: 's', defaultValue: '30', label: 'Input value 0–255 (0 = steam off)' },
     'steam-flow': { title: 'STEAM FLOW', unit: 'ml/s', defaultValue: '1.0', label: 'Input value between 0.1–10.0' },
     'flush': { title: 'FLUSH', unit: 's', defaultValue: '5', label: 'Input value 0–60 (0 = no flush)' },
-    'hot-water-vol': { title: 'HOT WATER VOL', unit: 'ml', defaultValue: '50', label: 'Input value 0–500 (0 = no limit)' },
+    'hot-water-vol': { title: 'HOT WATER VOL', unit: 'ml', defaultValue: '50', label: 'Input value 0–255 (0 = no limit)' },
     'hot-water-temp': { title: 'HOT WATER TEMP', unit: '°c', defaultValue: '85', label: 'Input value between 70–110' }
 };
 
@@ -394,6 +394,9 @@ async function openModal(inputElement, options = {}) {
             defaultValue: String(boundToDisplay(Number(config.defaultValue))),
             label: `Input value between ${boundToDisplay(70)}–${boundToDisplay(110)}`,
         };
+    }
+    if (currentFieldType === 'hot-water-vol' && hotWaterAmountUnit() === 'g') {
+        config = { ...config, title: 'Hot Water', unit: 'g' };
     }
     currentConfig = config;
     const decimalKey = document.querySelector('.numpad-modal-numpad-btn[data-action="decimal"]');

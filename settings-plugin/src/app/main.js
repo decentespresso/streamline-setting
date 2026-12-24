@@ -3,8 +3,7 @@
 // Phase 4 (PORT_PLAN.md §6): the chrome. The page markup arrives from
 // pages/settings.ts; this mounts settings-shell.js onto it, which owns the
 // navigation, the search, the category loaders and save/cancel. Categories
-// themselves are phase 5 — everything but Quick Adjustments and Maintenance
-// currently renders the placeholder in categories/legacy-category.js.
+// live in categories/ and settings.js.
 import { initializeSettingsShell } from "./settings-shell.js";
 import { initPrefs } from "./prefs.js";
 import { translatePage } from "./modules/i18n.js";

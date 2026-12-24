@@ -203,3 +203,8 @@ export function setScreensaverClockPosition(position) {
 // starts; the plugin has no Grind tile and never calls it.
 export async function applyPluginSetAsync() { return false; }
 export function setGrinderGrindStep() {}
+
+// ── Hot water tile ────────────────────────────────────────────────────────────
+// numpad-modal.js labels the skin's hot water tile with this. The settings page has no
+// such tile, so the unit never switches to grams here.
+export function hotWaterAmountUnit() { return 'ml'; }

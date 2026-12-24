@@ -15,8 +15,12 @@ import {
 } from './settings-data.js';
 import { SETTINGS_TREE as CANONICAL_SETTINGS_TREE } from './settings-tree.js';
 import { timeNav } from './modules/perf-probe.js';
+import { observeSelects } from './modules/custom-select.js';
+import { observeCelsiusLabels } from './celsius-label.js';
+import { getTempUnit } from './modules/units.js';
+import { trackNavHover } from './nav-hover.js';
 
-// [name, category, bengleOnly?] tuples for the pre-legacy-load nav and search,
+// [name, category, bengleOnly, keywords] tuples for the pre-legacy-load nav and search,
 // derived from the canonical tree (settings-tree.js) so the two can't drift —
 // name matches what translatePage() will show: i18nKey when set, else the
 // (prefix-stripped) name, since data-i18n-key is what actually drives the text.
@@ -26,18 +30,17 @@ const SETTINGS_TREE = Object.freeze(
         Object.freeze(category.subcategories.map(sub => {
             const prefix = sub.name.match(/^(\d+\.\s*)/)?.[0] || '';
             const name = prefix + (sub.i18nKey || sub.name.slice(prefix.length));
-            return Object.freeze(sub.bengleOnly ? [name, sub.settingsCategory, true] : [name, sub.settingsCategory]);
+            return Object.freeze([name, sub.settingsCategory, Boolean(sub.bengleOnly), sub.keywords || '']);
         }))
     ]))
 );
 
 const CATEGORY_LOADERS = Object.freeze({
-    quickadjustments: () => import('./categories/quick-adjustments.js'),
+    quickadjustments: () => import('./categories/legacy-category.js'),
     bluetooth: () => import('./categories/connections.js'),
     calibration: () => import('./categories/legacy-category.js'),
-    machine: () => import('./categories/legacy-category.js'),
     maintenance: () => import('./categories/maintenance.js'),
-    skin: () => import('./categories/legacy-category.js'),
+    skin: () => import('./categories/skin.js'),
     language: () => import('./categories/legacy-category.js'),
     extensions: () => import('./categories/legacy-category.js'),
     miscellaneous: () => import('./categories/legacy-category.js'),
@@ -47,6 +50,8 @@ const CATEGORY_LOADERS = Object.freeze({
 
 let currentRoot = null;
 let currentCleanup = null;
+let selectCleanup = null;
+let celsiusCleanup = null;
 let activeMainCategory = 'quickadjustments';
 let renderSequence = 0;
 let legacyMounted = false;
@@ -85,10 +90,10 @@ function renderSubcategories(mainCategory) {
     const panel = document.getElementById('sub-categories-panel');
     if (!panel) return;
     const items = availableSubcategories(mainCategory);
-    panel.innerHTML = `<ul class="space-y-1">${items.map(([name, category]) => {
-        const prefix = name.match(/^(\d+\.\s*)/)?.[1] || '';
-        const label = prefix ? name.slice(prefix.length) : name;
-        return `<li><button class="settings-subnav-btn w-full text-left px-4 py-3 rounded-lg text-[24px] text-[#959595] hover:text-white hover:bg-[#2c4a7a] flex items-center" data-category="${category}">${prefix}<span data-i18n-key="${label}">${label}</span></button></li>`;
+    panel.innerHTML = `<ul class="space-y-1">${items.map(([name, category], index) => {
+        const label = name.replace(/^\d+\.\s*/, '');
+        const prefix = `${index + 1}. `;
+        return `<li><button class="settings-subnav-btn w-full text-left px-4 py-3 rounded-lg text-[24px] text-[#959595]" data-category="${category}">${prefix}<span data-i18n-key="${label}">${label}</span></button></li>`;
     }).join('')}</ul>`;
     translatePage();
 }
@@ -98,8 +103,9 @@ function renderSkeleton() {
     if (!content) return null;
     content.innerHTML = `
         <div class="flex flex-col gap-[28px] w-full" role="status" aria-busy="true">
-            <div class="h-[44px] w-[42%] mx-auto rounded-[6px] bg-[var(--profile-button-background-color)]"></div>
-            <div class="h-px w-full bg-[var(--border-color)]"></div>
+            <div class="settings-page-title flex flex-col justify-center">
+                <div class="h-[44px] w-[42%] mx-auto rounded-[6px] bg-[var(--profile-button-background-color)]"></div>
+            </div>
             <div class="h-[190px] w-[590px] mx-auto rounded-[6px] bg-[var(--profile-button-background-color)]"></div>
             <div class="h-[190px] w-[590px] mx-auto rounded-[6px] bg-[var(--profile-button-background-color)]"></div>
             <span class="sr-only">Loading settings</span>
@@ -130,7 +136,8 @@ async function renderCategory(mainCategory, category) {
         nav.done();
     } catch (error) {
         if (sequence !== renderSequence) return;
-        content.innerHTML = `<div class="flex flex-col items-center justify-center h-full gap-[24px]" role="alert"><p class="text-red-500 text-[24px]">Failed to load settings</p><button type="button" data-retry-category class="bg-[var(--button-primary-bg)] h-[72px] px-[48px] rounded-[10px] text-white text-[24px] font-bold">Retry</button></div>`;
+        content.innerHTML = `<div class="flex flex-col items-center justify-center h-full gap-[24px]" role="alert"><p class="text-red-500 text-[24px]" data-i18n-key="Failed to load settings">Failed to load settings</p><button type="button" data-retry-category class="bg-[var(--button-primary-bg)] h-[62px] px-[32px] rounded-[67.5px] text-white text-[24px] font-bold" data-i18n-key="Retry">Retry</button></div>`;
+        translatePage();
         content.querySelector('[data-retry-category]')?.addEventListener('click', () => renderCategory(mainCategory, category), { once: true });
     }
 }
@@ -146,7 +153,7 @@ function selectMainCategory(button, requestedCategory = null) {
         target.click();
     } else {
         const content = document.getElementById('settings-content-area');
-        if (content) content.innerHTML = '<div class="flex items-center justify-center h-full text-[28px] text-[var(--text-primary)]">No matching settings</div>';
+        if (content) content.innerHTML = '<div class="flex items-center justify-center h-full text-[24px] text-[var(--text-primary)]">No matching settings</div>';
     }
 }
 
@@ -191,15 +198,16 @@ function renderSearchResults(searchTerm) {
         const mainSourceLabel = mainButton?.querySelector('span')?.dataset.i18nKey || mainCategory;
         const mainMatches = mainLabel.toLocaleLowerCase().includes(term)
             || mainSourceLabel.toLocaleLowerCase().includes(term);
-        availableSubcategories(mainCategory).forEach(([name, category]) => {
+        availableSubcategories(mainCategory).forEach(([name, category, , keywords]) => {
             const sourceLabel = name.replace(/^\d+\.\s*/, '');
             const label = getTranslation(sourceLabel);
             if (!mainMatches
                 && !sourceLabel.toLocaleLowerCase().includes(term)
-                && !label.toLocaleLowerCase().includes(term)) return;
+                && !label.toLocaleLowerCase().includes(term)
+                && ![].concat(keywords).flatMap(key => [key, getTranslation(key)]).join(' ').toLocaleLowerCase().includes(term)) return;
             const button = document.createElement('button');
             button.type = 'button';
-            button.className = 'settings-search-result w-full text-left px-4 py-3 rounded-lg text-[22px] text-[var(--text-primary)] hover:bg-[#2c4a7a] hover:text-white flex items-center gap-[10px]';
+            button.className = 'settings-search-result w-full text-left px-4 py-3 rounded-lg text-[24px] text-[var(--text-primary)] hover:bg-[#2c4a7a] hover:text-white flex items-center gap-[10px]';
             button.dataset.mainCategory = mainCategory;
             button.dataset.category = category;
             button.textContent = `${mainLabel} \u203a ${label}`;
@@ -208,7 +216,7 @@ function renderSearchResults(searchTerm) {
     });
     if (!fragment.childNodes.length) {
         const empty = document.createElement('p');
-        empty.className = 'p-4 text-center text-[22px] text-[var(--text-primary)] opacity-60';
+        empty.className = 'p-4 text-center text-[24px] text-[var(--text-primary)] opacity-60';
         empty.textContent = getTranslation('No settings match your search');
         fragment.appendChild(empty);
     }
@@ -371,6 +379,11 @@ export async function initializeSettingsShell() {
     startSettingsData();
     warmSensorCalibrationInBackground();
     bindShell(root);
+    trackNavHover(root);
+    selectCleanup?.();
+    selectCleanup = observeSelects(document.getElementById('settings-content-area'));
+    celsiusCleanup?.();
+    celsiusCleanup = observeCelsiusLabels(root, { unit: getTempUnit });
     initResizableSeparators();
     const saved = readSettingsLocation();
     const first = document.getElementById(`${saved?.mainCategory || 'quickadjustments'}-btn`)
@@ -382,6 +395,10 @@ export async function initializeSettingsShell() {
 export function cleanupSettingsShell() {
     currentCleanup?.();
     currentCleanup = null;
+    selectCleanup?.();
+    selectCleanup = null;
+    celsiusCleanup?.();
+    celsiusCleanup = null;
     currentRoot = null;
     legacyMounted = false;
     renderSequence += 1;
