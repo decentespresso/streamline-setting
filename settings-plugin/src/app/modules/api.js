@@ -1789,7 +1789,7 @@ export async function setMachineState(newState) {
     if (!response.ok) {
         const refusal = response.status === 400 ? await response.json().catch(() => null) : null;
         if (refusal?.type === 'block_no_scale') ui.showToast('No scale connected — shot blocked', 4000, 'error');
-        throw new Error(`Failed to set machine state to ${newState}`);
+        throw Object.assign(new Error(`Failed to set machine state to ${newState}`), { status: response.status });
     }
     return response;
 }
@@ -2004,14 +2004,27 @@ export async function recordSavedValue(key, value) {
     await Promise.all([persistLastValue(pendingPushKey(key), null), persistSharedValue(key, value)]);
 }
 
+async function pushHotWater(key, value, hotWaterData) {
+    try {
+        return await pushRemembered(key, value, () => updateWorkflow({ hotWaterData }, 'api.hotWater'));
+    } catch (error) {
+        const supersededByNewerPush = lastOwnPush.get(key)?.value !== value;
+        if (!supersededByNewerPush) {
+            lastOwnPush.delete(key);
+            await persistLastValue(pendingPushKey(key), null);
+        }
+        throw error;
+    }
+}
+
 export async function setTargetHotWaterVolume(volume) {
     const value = Math.min(255, parseFloat(volume));
-    return pushRemembered(HOT_WATER_VOLUME_LAST_VALUE_KEY, value, () => updateWorkflow({ hotWaterData: { volume: value } }, 'api.hotWater'));
+    return pushHotWater(HOT_WATER_VOLUME_LAST_VALUE_KEY, value, { volume: value });
 }
 
 export async function setTargetHotWaterTemp(temp) {
     const value = parseFloat(temp);
-    return pushRemembered(HOT_WATER_TEMP_LAST_VALUE_KEY, value, () => updateWorkflow({ hotWaterData: { targetTemperature: value } }, 'api.hotWater'));
+    return pushHotWater(HOT_WATER_TEMP_LAST_VALUE_KEY, value, { targetTemperature: value });
 }
 
 export async function setTargetHotWaterDuration(duration) {
@@ -3493,6 +3506,12 @@ export async function getAllSkins() {
     const response = await fetch(`${API_BASE_URL}/webui/skins`);
     if (!response.ok) throw new Error(`Failed to get skins: ${response.status} ${response.statusText}`);
     return response.json();
+}
+
+export async function getServedSkinVersion() {
+    const response = await fetch(new URL('../../skin-manifest.json', import.meta.url), { cache: 'no-store' });
+    if (!response.ok) throw new Error(`Failed to read the served skin manifest: ${response.status}`);
+    return (await response.json()).version;
 }
 
 export async function getDefaultSkin() {
